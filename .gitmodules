@@ -1,0 +1,8 @@
+[submodule "vendor/secro"]
+	path = vendor/secro
+	url = https://github.com/poohuy/secro.git
+	shallow = true
+[submodule "vendor/anti-ad-core"]
+	path = vendor/anti-ad-core
+	url = https://github.com/poohuy/anti-ad-core.git
+	shallow = true
