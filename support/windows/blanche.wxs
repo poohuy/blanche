@@ -1,0 +1,27 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs" xmlns:bal="http://wixtoolset.org/schemas/v4/wxs/bal">
+  <Bundle Name="Blanche"
+          Version="0.1.0"
+          UpgradeCode="4cfc4318-b9be-5373-82f7-07b35b56e9df">
+
+    <Variable Name="InstallFolder"
+          Type="formatted"
+          Value="[ProgramFiles64Folder]Blanche\Blanche"
+          bal:Overridable="yes" />
+
+    <BootstrapperApplication>
+      <bal:WixStandardBootstrapperApplication
+        LicenseUrl="https://www.mozilla.org/en-US/MPL/2.0/"
+        Theme="hyperlinkLicense"
+        />
+    </BootstrapperApplication>
+    <Chain>
+      <MsiPackage
+          SourceFile="Installer.msi"
+          Compressed="yes"
+          DisplayName="Blanche"
+          ForcePerMachine="yes">
+        <MsiProperty Name="INSTALLDIR" Value="[InstallFolder]" />
+      </MsiPackage>
+    </Chain>
+  </Bundle>
+</Wix>

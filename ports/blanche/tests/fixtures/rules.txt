@@ -1,0 +1,13 @@
+! Synthetic browser integration fixtures
+! Disclosure-Label: Paid placement
+/^https://search\.test/ads/system/header-bidding\.js(?:[?]|$)/$script,third-party,match-case
+/^https://content\.adnet\.test/placement\.core\.2\.js(?:[?]|$)/$script,third-party,match-case
+grocer.test##body:not(.modal-open) div.AppInviteContainer.js-app-banner
+grocer.test##div.AppInviteContainer.js-app-banner div.AppInvite__ImgContainer
+grocer.test##div.AppInviteContainer.js-app-banner div.AppInvite__HeaderInner
+grocer.test##div.AppInviteContainer.js-app-banner a._skipclose
+publisher.test##div.ads-top__fixed.ads-top__fixed-after-rates
+shop.search.test##div.AppSheet a.app-link[href^="https://apps.test?adj_t="]
+##:is(article,aside,div,section)[itemscope][itemtype~="https://schema.org/WPAdBlock"]
+##:is(article,aside,div,section)[itemscope][itemtype~="http://schema.org/WPAdBlock"]
+##article:ad-disclosure

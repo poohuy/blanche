@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Blanche
+GenericName=Web Browser
+Exec=/opt/blanche/blanche %u
+Icon=org.blanche.browser
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=org.blanche.browser

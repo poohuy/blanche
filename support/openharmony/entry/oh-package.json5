@@ -1,0 +1,12 @@
+{
+  "license": "Apache-2.0",
+  "devDependencies": {},
+  "author": "",
+  "name": "blanche",
+  "description": "Please describe the basic information.",
+  "main": "",
+  "version": "0.9.0",
+  "dependencies": {
+    "libblanche.so": "file:./src/main/cpp/types/libentry"
+  }
+}

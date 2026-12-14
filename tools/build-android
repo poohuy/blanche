@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Build the Android browser library, DNS worker and APK for one ABI."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[1]
+TARGETS = {
+    "arm64": ("aarch64-linux-android", "aarch64-linux-android"),
+    "armv7": ("armv7-linux-androideabi", "armv7a-linux-androideabi"),
+    "x64": ("x86_64-linux-android", "x86_64-linux-android"),
+    "x86": ("i686-linux-android", "i686-linux-android"),
+}
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--abi", choices=TARGETS, default="arm64")
+    parser.add_argument("--release", action="store_true")
+    parser.add_argument("--native-only", action="store_true")
+    args = parser.parse_args()
+    target, compiler = TARGETS[args.abi]
+    ndk = os.environ.get("ANDROID_NDK_ROOT")
+    if not ndk:
+        parser.error("set ANDROID_NDK_ROOT to the installed Android NDK")
+    compilers = sorted(Path(ndk).glob(f"toolchains/llvm/prebuilt/*/bin/{compiler}29-clang"))
+    if not compilers:
+        parser.error("Android NDK clang for API 29 was not found")
+    cc = compilers[0]
+    key = target.replace("-", "_")
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
+    env = {**os.environ, "CARGO_TARGET_DIR": str(target_dir),
+           f"CC_{key}": str(cc), f"CXX_{key}": str(cc) + "++",
+           f"AR_{key}": str(cc.parent / "llvm-ar"),
+           f"CARGO_TARGET_{key.upper()}_LINKER": str(cc)}
+    subprocess.run([ROOT / "tools/prepare"], check=True)
+    cargo_flags = ["--locked", "--target", target] + (["--release"] if args.release else [])
+    subprocess.run(["cargo", "rustc", *cargo_flags, "-p", "blanche", "--lib",
+                    "--no-default-features", "--features", "default_base", "--crate-type", "cdylib"],
+                   cwd=ROOT, env=env, check=True)
+    subprocess.run(["cargo", "build", *cargo_flags, "-p", "servo-system-resolver",
+                    "--bin", "secro-dns-worker"], cwd=ROOT, env=env, check=True)
+    if not args.native_only:
+        profile = "release" if args.release else "debug"
+        env["SERVO_TARGET_DIR"] = str(target_dir / target / profile)
+        variant = args.abi[0].upper() + args.abi[1:] + profile.capitalize()
+        subprocess.run(["./gradlew", f":servoapp:assemble{variant}"],
+                       cwd=ROOT / "support/android/apk", env=env, check=True)
+
+if __name__ == "__main__":
+    main()

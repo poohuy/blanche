@@ -1,0 +1,52 @@
+[
+  {
+    "host": "publisher.test",
+    "category": "banner",
+    "policy": "remove",
+    "dom": {
+      "tag": "div",
+      "classes": "ads-top__fixed ads-top__fixed-after-rates",
+      "text": "banner"
+    }
+  },
+  {
+    "host": "publisher.test",
+    "category": "editorial",
+    "policy": "keep",
+    "dom": {
+      "tag": "div",
+      "classes": "news",
+      "text": "editorial"
+    }
+  },
+  {
+    "host": "grocer.test",
+    "category": "app invitation",
+    "policy": "remove",
+    "dom": {
+      "tag": "div",
+      "classes": "AppInviteContainer js-app-banner",
+      "text": "app invitation"
+    }
+  },
+  {
+    "host": "grocer.test",
+    "category": "store promotion",
+    "policy": "keep",
+    "dom": {
+      "tag": "div",
+      "classes": "offer",
+      "text": "store promotion"
+    }
+  },
+  {
+    "host": "store.test",
+    "category": "first-party promotion",
+    "policy": "keep",
+    "dom": {
+      "tag": "div",
+      "classes": "ads-top__fixed ads-top__fixed-after-rates",
+      "text": "first-party promotion"
+    }
+  }
+]

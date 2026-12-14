@@ -1,0 +1,3604 @@
+diff --git a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -33,6 +33,7 @@
+ rust-version = "1.88.0"
+ 
+ [workspace.dependencies]
++anti-ad-core = { path = "../../vendor/anti-ad-core" }
+ cap-primitives = "4.0.3"
+ cap-std = "4.0.3"
+ accesskit = { version = "0.25", features = ["serde"] }
+diff --git a/components/constellation/constellation.rs b/components/constellation/constellation.rs
+--- a/components/constellation/constellation.rs
++++ b/components/constellation/constellation.rs
+@@ -603,6 +603,7 @@
+ 
+     let (network, requests) = generic_channel::channel().ok_or("network channel unavailable")?;
+     let browser = BrowserResourceThreads {
++        local_filter_rule_count: Default::default(),
+         browser: ResourceThreads::new(network.clone()),
+         content: ResourceThreads::new(network),
+     };
+@@ -1641,6 +1642,27 @@
+             .as_ref()
+     }
+ 
++    fn update_network_document_url(&self, id: PipelineId, ready: Option<GenericSender<()>>) {
++        let Some(pipeline) = self.pipelines.get(&id) else {
++            return;
++        };
++        let Some(token) = pipeline.network_document_token else {
++            return;
++        };
++        let network = if pipeline.event_loop.is_private() {
++            &self.private_resource_threads.browser
++        } else {
++            &self.public_resource_threads.browser
++        };
++        let _ = network
++            .core_thread
++            .send(net_traits::CoreResourceMsg::UpdateNetworkDocumentUrl(
++                token,
++                pipeline.url.clone(),
++                ready,
++            ));
++    }
++
+     fn spawn_selected_pipeline(
+         &mut self,
+         mut info: NewPipelineInfo,
+@@ -3276,20 +3298,22 @@
+                 ));
+             },
+             // Handle a push history state request.
+-            ScriptToConstellationMessage::PushHistoryState(history_state_id, url) => {
++            ScriptToConstellationMessage::PushHistoryState(history_state_id, url, ready) => {
+                 self.handle_history_state_msg(
+                     source_pipeline_id,
+                     history_state_id,
+                     url,
+                     NavigationHistoryBehavior::Push,
++                    ready,
+                 );
+             },
+-            ScriptToConstellationMessage::ReplaceHistoryState(history_state_id, url) => {
++            ScriptToConstellationMessage::ReplaceHistoryState(history_state_id, url, ready) => {
+                 self.handle_history_state_msg(
+                     source_pipeline_id,
+                     history_state_id,
+                     url,
+                     NavigationHistoryBehavior::Replace,
++                    ready,
+                 );
+             },
+             // Handle a joint session history length request.
+@@ -3409,6 +3433,10 @@
+                                 allows_browser_internals: pipeline.internal_page
+                                     == Some(InternalPage::Privileged)
+                                     || pref!(expose_servointernals_globally),
++                                document_url:
++                                    net_traits::request::RequestClient::filter_document_url(
++                                        pipeline.url.clone(),
++                                    ),
+                                 webview: pipeline.webview_id,
+                                 pipeline: pipeline.id,
+                                 client,
+@@ -4558,6 +4586,7 @@
+                 creator_client: net_traits::request::RequestClient {
+                     network_worker_token: Some(token),
+                     network_document_token: None,
++                    document_url: None,
+                     preloaded_resources: Default::default(),
+                     policy_container: Default::default(),
+                     origin: net_traits::request::Origin::Origin(key.origin.clone()),
+@@ -4801,6 +4830,7 @@
+             scope.creator_client.origin = net_traits::request::Origin::Origin(origin);
+             scope.creator_client.is_nested_browsing_context =
+                 pipeline.browsing_context_id != pipeline.webview_id;
++            scope.creator_client.document_url = None;
+             scope.creator_client.preloaded_resources.clear();
+             scope.init.resource_threads = resource_threads.clone();
+         }
+@@ -7276,7 +7306,14 @@
+                 browsing_context_id,
+                 webview_id,
+                 new_pipeline_id,
+-                UpdatePipelineIdReason::Traversal,
++                script_traits::IFrameUpdate {
++                    reason: UpdatePipelineIdReason::Traversal,
++                    filtered: self
++                        .pipelines
++                        .get(&new_pipeline_id)
++                        .and_then(|p| p.navigation.as_ref())
++                        .is_some_and(|n| n.filtered_frame),
++                },
+             );
+             self.send_message_to_pipeline(parent_pipeline_id, msg, "Child traversed after closure");
+         }
+@@ -7306,6 +7343,7 @@
+         pipeline.history_state = restored.as_ref().and(state);
+         pipeline.url = url.clone();
+         let msg = ScriptThreadMessage::UpdateHistoryState(pipeline_id, restored, url);
++        self.update_network_document_url(pipeline_id, None);
+         self.send_message_to_pipeline(pipeline_id, msg, "History state updated after closure");
+     }
+ 
+@@ -7330,6 +7368,7 @@
+         value: Box<servo_constellation_traits::SerializedHistoryState>,
+         url: ServoUrl,
+         behavior: NavigationHistoryBehavior,
++        ready: Option<GenericSender<()>>,
+     ) {
+         let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) else {
+             return;
+@@ -7368,6 +7407,7 @@
+                 });
+             self.close_inactive_history_pipelines(webview_id, discarded);
+         }
++        self.update_network_document_url(pipeline_id, ready);
+         self.notify_history_changed(webview_id);
+     }
+ 
+@@ -8240,7 +8280,14 @@
+                 change.browsing_context_id,
+                 webview_id,
+                 pipeline_id,
+-                UpdatePipelineIdReason::Navigation,
++                script_traits::IFrameUpdate {
++                    reason: UpdatePipelineIdReason::Navigation,
++                    filtered: self
++                        .pipelines
++                        .get(&pipeline_id)
++                        .and_then(|p| p.navigation.as_ref())
++                        .is_some_and(|n| n.filtered_frame),
++                },
+             );
+             let _ = parent_pipeline.event_loop.send(msg);
+         }
+diff --git a/components/constellation/pipeline.rs b/components/constellation/pipeline.rs
+--- a/components/constellation/pipeline.rs
++++ b/components/constellation/pipeline.rs
+@@ -282,6 +282,7 @@
+ 
+ /// One network fetch and one renderer binding for the entire navigation, including redirects.
+ pub(crate) struct BrowserNavigation {
++    pub(crate) filtered_frame: bool,
+     pub(crate) cross_site_for_cookies: bool,
+     pub(crate) direct_local: Option<(ImmutableOrigin, Vec<std::net::SocketAddr>)>,
+     pub(crate) id: RequestId,
+@@ -323,12 +324,14 @@
+             binding: None,
+             observation: Some(observation),
+             direct_local: None,
++            filtered_frame: false,
+             cross_site_for_cookies: true,
+             closed: false,
+         })
+     }
+ 
+     pub(crate) fn select(&mut self, ready: NavigationReady) {
++        self.filtered_frame = ready.filtered_frame;
+         self.binding = Some(ready.bind);
+     }
+ 
+@@ -1188,6 +1191,7 @@
+         let (bind, bound) = GenericCallback::new_blocking().expect("create test callback");
+         navigation.select(NavigationReady {
+             opener_policy: Default::default(),
++            filtered_frame: false,
+             url: actual.url.url(),
+             isolate: false,
+             bind,
+diff --git a/components/layout/accessibility/accessibility_node.rs b/components/layout/accessibility/accessibility_node.rs
+--- a/components/layout/accessibility/accessibility_node.rs
++++ b/components/layout/accessibility/accessibility_node.rs
+@@ -479,7 +479,7 @@
+         {
+             let data = dom_element.element_data();
+             let style = data.styles.primary();
+-            if style.get_display().is_none() {
++            if style.get_display().is_none() || dom_node.is_filtered_iframe() {
+                 self.clear_bounds();
+                 local_damage.insert(self.set_hidden());
+             } else {
+diff --git a/components/layout/display_list/mod.rs b/components/layout/display_list/mod.rs
+--- a/components/layout/display_list/mod.rs
++++ b/components/layout/display_list/mod.rs
+@@ -206,6 +206,9 @@
+     /// and is the focused frame in the frame tree.
+     frame_focused: bool,
+ 
++    /// Only later fragments can cover an iframe already emitted into this display list.
++    painted_iframe: bool,
++
+     /// Glyphs of the text fragment being built, reused across fragments to avoid
+     /// an allocation per fragment.
+     glyph_buffer: Vec<GlyphInstance>,
+@@ -250,6 +253,53 @@
+ }
+ 
+ impl DisplayListBuilder<'_> {
++    /// Emit an opaque pattern in the embedding document's clip and spatial node.
++    fn push_filtered_frame(
++        list: &mut wr::DisplayListBuilder,
++        common: wr::CommonItemProperties,
++        scroll_id: Option<u64>,
++    ) {
++        let bounds = common.clip_rect;
++        if bounds.is_empty() {
++            return;
++        }
++        let stops =
++            [(0.0, 0.49), (0.50, 0.49), (0.50, 0.57), (1.0, 0.57)].map(|(offset, value)| {
++                wr::GradientStop {
++                    offset,
++                    color: wr::ColorF::new(value, value, value, 1.0),
++                }
++            });
++        let gradient = list.create_gradient(
++            LayoutPoint::zero(),
++            LayoutPoint::new(3.0, 3.0),
++            stops.to_vec(),
++            wr::ExtendMode::Repeat,
++        );
++        list.push_gradient(&common, bounds, gradient, bounds.size(), Default::default());
++        if let Some(id) = scroll_id {
++            Self::push_input_region(
++                list,
++                &common,
++                (id, paint_api::display_list::FILTERED_FRAME_HIT),
++            );
++        }
++    }
++
++    fn push_input_region(
++        list: &mut wr::DisplayListBuilder,
++        common: &wr::CommonItemProperties,
++        tag: wr::ItemTag,
++    ) {
++        list.push_hit_test(
++            common.clip_rect,
++            common.clip_chain_id,
++            common.spatial_id,
++            common.flags,
++            tag,
++        );
++    }
++
+     #[expect(clippy::too_many_arguments)]
+     pub(crate) fn build(
+         stacking_context_tree: &mut StackingContextTree,
+@@ -307,6 +357,7 @@
+             container_timing_enabled: pref!(container_timing_enabled),
+             shell_background_color,
+             frame_focused,
++            painted_iframe: false,
+             glyph_buffer: Vec::new(),
+         };
+ 
+@@ -991,7 +1042,12 @@
+         BuilderForBoxFragment::new(fragment, state.origin).build(self, state);
+     }
+ 
+-    fn visit_iframe(&mut self, state: &TraversalState, fragment: &Arc<IFrameFragment>) {
++    fn visit_iframe(
++        &mut self,
++        state: &TraversalState,
++        owner: &Arc<BoxFragment>,
++        fragment: &Arc<IFrameFragment>,
++    ) {
+         fragment.base.visit_fragment(self);
+ 
+         let style = fragment.style.borrow();
+@@ -1005,6 +1061,7 @@
+             .translate(state.origin.to_vector())
+             .to_webrender();
+         let pipeline_id = fragment.pipeline_id.into();
++        self.painted_iframe |= !rect.is_empty();
+ 
+         // The scroll tree transforms are calculated for query coordinates (relative
+         // to the document origin), but display list coordinates are relative to the
+@@ -1013,25 +1070,43 @@
+             .paint_info
+             .scroll_tree
+             .reference_frame_offset(state.spatial_id);
++        let accepts_input = hit_test::accepts_pointer_input(&style);
+         self.paint_info.iframes.insert(
+             pipeline_id,
+-            (
+-                state.spatial_id,
+-                rect.translate(reference_frame_origin.to_vector()),
+-            ),
++            paint_api::display_list::IFrameSurface {
++                spatial_node: state.spatial_id,
++                rect: rect.translate(reference_frame_origin.to_vector()),
++                accepts_pointer_input: accepts_input,
++            },
+         );
+ 
+-        let common = self.common_properties(state, rect, &style);
+-        self.wr().push_iframe(
+-            rect,
+-            common.clip_rect,
+-            &wr::SpaceAndClipInfo {
+-                spatial_id: common.spatial_id,
+-                clip_chain_id: common.clip_chain_id,
+-            },
+-            pipeline_id,
+-            true,
+-        );
++        let mut common = self.common_properties(state, rect, &style);
++        if fragment.filtered {
++            let radii = offset_radii(
++                owner.border_radius(),
++                -(owner.border() + owner.padding()).to_webrender(),
++            );
++            if let Some(clip) = self.maybe_create_clip(state, radii, rect, false) {
++                common.clip_chain_id = clip;
++            }
++            let scroll_id = accepts_input.then(|| {
++                self.paint_info
++                    .external_scroll_id_for_scroll_tree_node(state.spatial_id)
++                    .0
++            });
++            Self::push_filtered_frame(self.wr(), common, scroll_id);
++        } else {
++            self.wr().push_iframe(
++                rect,
++                common.clip_rect,
++                &wr::SpaceAndClipInfo {
++                    spatial_id: common.spatial_id,
++                    clip_chain_id: common.clip_chain_id,
++                },
++                pipeline_id,
++                true,
++            );
++        }
+         // From <https://www.w3.org/TR/paint-timing/#mark-paint-timing>:
+         // > A parent frame should not be aware of the paint events from its
+         // > child iframes, and vice versa. This means that a frame that
+@@ -1155,6 +1230,22 @@
+         let style = fragment.style();
+         if style.get_inherited_box().visibility != Visibility::Visible {
+             return;
++        }
++        if self.painted_iframe
++            && fragment.base.tag.is_some()
++            && hit_test::accepts_pointer_input(&style)
++        {
++            let rect = fragment
++                .base
++                .rect()
++                .translate(state.origin.to_vector())
++                .to_webrender();
++            let common = self.common_properties(state, rect, &style);
++            let id = self
++                .paint_info
++                .external_scroll_id_for_scroll_tree_node(state.spatial_id)
++                .0;
++            Self::push_input_region(self.wr(), &common, (id, 0));
+         }
+         Fragment::build_display_list_for_text_fragment(fragment, self, state, &line_box_rect);
+     }
+@@ -1704,6 +1795,21 @@
+             return;
+         }
+ 
++        if builder.painted_iframe
++            && self.fragment.base.tag.is_some()
++            && hit_test::accepts_pointer_input(self.fragment.style())
++        {
++            let mut common =
++                builder.common_properties(state, self.border_rect, self.fragment.style());
++            if let Some(clip) = self.border_edge_clip(builder, state, false) {
++                common.clip_chain_id = clip;
++            }
++            let id = builder
++                .paint_info
++                .external_scroll_id_for_scroll_tree_node(state.spatial_id)
++                .0;
++            DisplayListBuilder::push_input_region(builder.wr(), &common, (id, 0));
++        }
+         self.build_backdrop_filter(builder, state);
+         self.build_background(builder, state);
+         self.build_box_shadow(builder, state);
+@@ -3100,3 +3206,83 @@
+             }
+     }
+ }
++
++#[test]
++fn filtered_frame_resizes_the_hatch_and_input_region_together() {
++    let pipeline = wr::PipelineId(1, 2);
++    for size in [
++        LayoutSize::zero(),
++        LayoutSize::new(320.0, 50.0),
++        LayoutSize::new(96.5, 7000.0),
++    ] {
++        let bounds = LayoutRect::from_origin_and_size(LayoutPoint::new(5.5, 128.0), size);
++        let mut list = wr::DisplayListBuilder::new(pipeline);
++        list.begin();
++        let common =
++            wr::CommonItemProperties::new(bounds, wr::SpaceAndClipInfo::root_scroll(pipeline));
++        DisplayListBuilder::push_filtered_frame(&mut list, common, Some(17));
++        let list = list.end().1;
++        let mut items = list.iter();
++        let mut paint = 0;
++        let mut input = 0;
++        while let Some(item) = items.next() {
++            match item.item() {
++                wr::DisplayItem::Gradient(item) => {
++                    assert_eq!(item.bounds, bounds);
++                    assert_eq!(item.gradient.extend_mode, wr::ExtendMode::Repeat);
++                    paint += 1;
++                },
++                wr::DisplayItem::HitTest(item) => {
++                    assert_eq!(item.rect, bounds);
++                    assert_eq!(item.tag, (17, paint_api::display_list::FILTERED_FRAME_HIT));
++                    input += 1;
++                },
++                item => panic!("unexpected content in a filtered frame: {item:?}"),
++            }
++        }
++        assert_eq!(
++            (paint, input),
++            if size.is_empty() { (0, 0) } else { (1, 1) }
++        );
++    }
++}
++
++#[test]
++fn filtered_frame_honors_pointer_transparency_and_foreground_paint_order() {
++    let pipeline = wr::PipelineId(1, 2);
++    let bounds = LayoutRect::from_size(LayoutSize::new(48.0, 32.0));
++    for interactive in [false, true] {
++        let mut list = wr::DisplayListBuilder::new(pipeline);
++        list.begin();
++        let common =
++            wr::CommonItemProperties::new(bounds, wr::SpaceAndClipInfo::root_scroll(pipeline));
++        DisplayListBuilder::push_input_region(&mut list, &common, (3, 0));
++        DisplayListBuilder::push_filtered_frame(&mut list, common, interactive.then_some(4));
++        DisplayListBuilder::push_input_region(&mut list, &common, (5, 0));
++        let list = list.end().1;
++        let mut items = list.iter();
++        let mut tags = Vec::new();
++        let mut painted = false;
++        while let Some(item) = items.next() {
++            match item.item() {
++                wr::DisplayItem::HitTest(item) => {
++                    assert_eq!(item.spatial_id, common.spatial_id);
++                    assert_eq!(item.clip_chain_id, common.clip_chain_id);
++                    tags.push(item.tag);
++                },
++                wr::DisplayItem::Gradient(item) => {
++                    assert_eq!(item.bounds, bounds);
++                    painted = true;
++                },
++                _ => {},
++            }
++        }
++        assert!(painted);
++        let mut expected = vec![(3, 0)];
++        if interactive {
++            expected.push((4, paint_api::display_list::FILTERED_FRAME_HIT));
++        }
++        expected.push((5, 0));
++        assert_eq!(tags, expected);
++    }
++}
+diff --git a/components/layout/dom.rs b/components/layout/dom.rs
+--- a/components/layout/dom.rs
++++ b/components/layout/dom.rs
+@@ -662,6 +662,7 @@
+             (Some(pipeline_id), Some(browsing_context_id)) => Some(IFrameInfo {
+                 pipeline_id,
+                 browsing_context_id,
++                filtered: self.is_filtered_iframe(),
+             }),
+             _ => None,
+         }
+diff --git a/components/layout/fragment_tree/fragment.rs b/components/layout/fragment_tree/fragment.rs
+--- a/components/layout/fragment_tree/fragment.rs
++++ b/components/layout/fragment_tree/fragment.rs
+@@ -168,6 +168,7 @@
+ 
+ #[derive(MallocSizeOf)]
+ pub(crate) struct IFrameFragment {
++    pub filtered: bool,
+     pub base: BaseFragment,
+     pub style: SharedStyle,
+     pub pipeline_id: PipelineId,
+diff --git a/components/layout/replaced.rs b/components/layout/replaced.rs
+--- a/components/layout/replaced.rs
++++ b/components/layout/replaced.rs
+@@ -132,6 +132,7 @@
+ 
+ #[derive(Debug, MallocSizeOf)]
+ pub(crate) struct IFrameInfo {
++    pub filtered: bool,
+     pub pipeline_id: PipelineId,
+     pub browsing_context_id: BrowsingContextId,
+ }
+@@ -598,6 +599,7 @@
+                 );
+                 vec![FragmentAndLogicalRect::new(
+                     Fragment::IFrame(Arc::new(IFrameFragment {
++                        filtered: iframe.filtered,
+                         base,
+                         style: style.clone().into(),
+                         pipeline_id: iframe.pipeline_id,
+diff --git a/components/net/Cargo.toml b/components/net/Cargo.toml
+--- a/components/net/Cargo.toml
++++ b/components/net/Cargo.toml
+@@ -22,6 +22,7 @@
+ tracing = ["dep:tracing", "profile_traits/tracing"]
+ 
+ [dependencies]
++anti-ad-core.workspace = true
+ servo-system-resolver = { workspace = true }
+ cap-std = { workspace = true }
+ aws-lc-rs = { workspace = true, optional = true }
+diff --git a/components/net/ad_filter.rs b/components/net/ad_filter.rs
+new file mode 100644
+--- /dev/null
++++ b/components/net/ad_filter.rs
+@@ -0,0 +1,193 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++use std::io;
++use std::path::Path;
++
++use anti_ad_core::{AdCore, Load, PROFILE_FILTER_FILE, ResourceKind, read_filter_file};
++use net_traits::request::{Destination, Origin, Request, RequestMode};
++use servo_url::ServoUrl;
++
++/// Both browsing modes use the same rules but have independent matcher caches.
++pub(crate) fn load_profile_filters(
++    directory: &Path,
++) -> (Option<AdCore>, Option<AdCore>, Vec<String>) {
++    let snapshot = match read_filter_file(&directory.join(PROFILE_FILTER_FILE)) {
++        Ok(snapshot) => snapshot,
++        Err(error) => {
++            if error.kind() != io::ErrorKind::NotFound {
++                log::warn!(
++                    "Could not read the local content filter ({:?})",
++                    error.kind()
++                );
++            }
++            return (None, None, Vec::new());
++        },
++    };
++    let filters = AdCore::from_filter_text(&snapshot)
++        .and_then(|public| AdCore::from_filter_text(&snapshot).map(|private| (public, private)));
++    match filters {
++        Ok((public, private)) => {
++            // The parser validated label lengths, count and directive syntax in this snapshot.
++            let labels = snapshot
++                .trim_start_matches('\u{feff}')
++                .lines()
++                .filter_map(|line| line.trim().strip_prefix("! Disclosure-Label:"))
++                .map(|label| label.trim().to_owned())
++                .collect::<std::collections::BTreeSet<_>>()
++                .into_iter()
++                .collect();
++            (Some(public), Some(private), labels)
++        },
++        Err(error) => {
++            log::warn!("Local content filter rejected ({error:?})");
++            (None, None, Vec::new())
++        },
++    }
++}
++
++pub(crate) fn blocks_request(filter: &AdCore, request: &Request, url: &ServoUrl) -> bool {
++    blocks_target(filter, request, url, None)
++}
++
++pub(crate) fn blocks_resolved_host(
++    filter: Option<&AdCore>,
++    request: &Request,
++    canonical: Option<&str>,
++) -> bool {
++    let (Some(filter), Some(name)) = (filter, canonical) else {
++        return false;
++    };
++    blocks_target(filter, request, &request.current_url(), Some(name))
++}
++
++fn blocks_target(
++    filter: &AdCore,
++    request: &Request,
++    url: &ServoUrl,
++    canonical: Option<&str>,
++) -> bool {
++    if !matches!(url.scheme(), "http" | "https") {
++        return false;
++    }
++    let Some(client) = &request.client else {
++        return false;
++    };
++    let Origin::Origin(origin) = &client.origin else {
++        return false;
++    };
++    if !matches!(origin.scheme(), Some("http" | "https")) {
++        return false;
++    }
++    // Fetch represents the handshake as HTTP(S). ABP websocket rules match the wire URL.
++    let mut socket_url;
++    let (kind, url) = if matches!(request.mode, RequestMode::WebSocket { .. }) {
++        socket_url = url.clone();
++        if socket_url
++            .as_mut_url()
++            .set_scheme(if url.scheme() == "https" { "wss" } else { "ws" })
++            .is_err()
++        {
++            return false;
++        }
++        (ResourceKind::WebSocket, &socket_url)
++    } else {
++        let kind = match request.destination {
++            Destination::Document => ResourceKind::TopLevelDocument,
++            Destination::Frame | Destination::IFrame => ResourceKind::Frame,
++            // A navigation with ambiguous frame attribution must continue.
++            _ if request.mode == RequestMode::Navigate && !client.is_nested_browsing_context => {
++                ResourceKind::TopLevelDocument
++            },
++            Destination::Script
++            | Destination::ServiceWorker
++            | Destination::SharedWorker
++            | Destination::Worker
++            | Destination::AudioWorklet
++            | Destination::PaintWorklet => ResourceKind::Script,
++            Destination::Style | Destination::Xslt => ResourceKind::Stylesheet,
++            Destination::Image => ResourceKind::Image,
++            Destination::Font => ResourceKind::Font,
++            Destination::Audio | Destination::Video | Destination::Track => ResourceKind::Media,
++            Destination::Object | Destination::Embed => ResourceKind::Object,
++            Destination::None if request.initiator == net_traits::request::Initiator::None => {
++                ResourceKind::Fetch
++            },
++            _ => ResourceKind::Other,
++        };
++        (kind, url)
++    };
++    let document = client
++        .document_url
++        .as_ref()
++        .filter(|document| document.origin() == *origin);
++    let origin_url;
++    let initiator = if let Some(document) = document {
++        document.as_url()
++    } else {
++        let Ok(parsed) = url::Url::parse(&origin.ascii_serialization()) else {
++            return false;
++        };
++        origin_url = parsed;
++        &origin_url
++    };
++    let load = Load {
++        url: url.as_url(),
++        initiator: Some(initiator),
++        document: document.map(ServoUrl::as_url),
++        method: request.method.as_str(),
++        kind,
++    };
++    if request.require_network_client && document.is_none() {
++        return filter.blocks_without_document(load, canonical);
++    }
++    match canonical {
++        Some(name) => filter.blocks_canonical_host(load, name),
++        None => filter.decide(load).blocks_without_fallback(),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn document_context_omits_credentials_fragments_and_non_http_urls() {
++        use net_traits::request::RequestClient;
++        let url = ServoUrl::parse("https://user:password@example.test:8443/account?k=1#fragment")
++            .expect("test URL");
++        assert_eq!(
++            RequestClient::filter_document_url(url)
++                .expect("HTTP document")
++                .as_str(),
++            "https://example.test:8443/account?k=1"
++        );
++        assert!(
++            RequestClient::filter_document_url(
++                ServoUrl::parse("data:text/plain,test").expect("test URL")
++            )
++            .is_none()
++        );
++    }
++
++    #[test]
++    fn profile_snapshot_loads_for_both_modes_or_neither() {
++        let dir = tempfile::tempdir().expect("profile");
++        let path = dir.path().join("ad-filters.txt");
++        let enabled = || {
++            let (public, private, _) = load_profile_filters(dir.path());
++            (public.is_some(), private.is_some())
++        };
++        assert_eq!(enabled(), (false, false));
++        std::fs::write(&path, "||example.test^$image").expect("save valid snapshot");
++        assert_eq!(enabled(), (true, true));
++        std::fs::write(&path, "!#include unexpected.txt").expect("save unsupported snapshot");
++        assert_eq!(enabled(), (false, false));
++        std::fs::File::create(&path)
++            .expect("create snapshot")
++            .set_len(anti_ad_core::MAX_LIST_BYTES as u64 + 1)
++            .expect("set length");
++        assert_eq!(enabled(), (false, false));
++    }
++}
+diff --git a/components/net/fetch/cors_cache.rs b/components/net/fetch/cors_cache.rs
+--- a/components/net/fetch/cors_cache.rs
++++ b/components/net/fetch/cors_cache.rs
+@@ -180,6 +180,7 @@
+             .client(RequestClient {
+                 network_worker_token: None,
+                 network_document_token: None,
++                document_url: None,
+                 preloaded_resources: Default::default(),
+                 policy_container: Default::default(),
+                 origin: Origin::Origin(initiator),
+diff --git a/components/net/fetch/fetch_params.rs b/components/net/fetch/fetch_params.rs
+--- a/components/net/fetch/fetch_params.rs
++++ b/components/net/fetch/fetch_params.rs
+@@ -333,6 +333,17 @@
+             .map(|(route, lifetime)| (route.clone(), lifetime.subscribe()))
+     }
+ 
++    pub(crate) fn update_document_url(
++        &mut self,
++        token: NetworkDocumentToken,
++        url: servo_url::ServoUrl,
++    ) {
++        if let Some(document) = self.documents.get_mut(&token) {
++            document.document_url = RequestClient::filter_document_url(url)
++                .filter(|url| url.origin() == document.client.origin);
++        }
++    }
++
+     fn document_owner(
+         &self,
+         request: &Request,
+@@ -415,7 +426,18 @@
+ 
+     pub(crate) fn authorize_network_request(&self, request: &mut Request) -> bool {
+         if !request.origin.is_opaque() {
+-            return self.network_client(request).is_some();
++            if self.network_client(request).is_none() {
++                return false;
++            }
++            let client = request.client.as_mut().expect("registered client");
++            let approved_url = client
++                .network_document_token
++                .and_then(|token| self.documents.get(&token))
++                .and_then(|document| document.document_url.as_ref());
++            if client.document_url.is_some() {
++                client.document_url = approved_url.cloned();
++            }
++            return true;
+         }
+         // Sandboxed documents and data URL workers can use CORS from an opaque origin.
+         // The token identifies the owner, never a tuple origin for this request.
+@@ -437,6 +459,7 @@
+         request.origin = Origin::Origin(origin);
+         client.origin = request.origin.clone();
+         client.network_partition_key = None;
++        client.document_url = None;
+         client.preloaded_resources.clear();
+         request.preload_id = None;
+         request.credentials_mode = net_traits::request::CredentialsMode::Omit;
+@@ -555,6 +578,7 @@
+         let client = RequestClient {
+             network_worker_token: None,
+             network_document_token: Some(token),
++            document_url: None,
+             preloaded_resources: Default::default(),
+             policy_container: Default::default(),
+             origin: Origin::Origin(origin.clone()),
+@@ -581,6 +605,7 @@
+                 file_navigation: None,
+                 internal_document_url: Some(page.clone()),
+                 allows_browser_internals: true,
++                document_url: None,
+                 webview: TEST_WEBVIEW_ID,
+                 pipeline: TEST_PIPELINE_ID,
+                 client: NetworkClientContext {
+@@ -627,6 +652,7 @@
+         let client = RequestClient {
+             network_worker_token: Some(owner),
+             network_document_token: None,
++            document_url: None,
+             preloaded_resources: Default::default(),
+             policy_container: Default::default(),
+             origin: Origin::Origin(origin.clone()),
+@@ -728,6 +754,76 @@
+     }
+ 
+     #[test]
++    fn document_filter_exception_requires_the_profiles_current_url() {
++        let page = ServoUrl::parse("https://shop.example/checkout").unwrap();
++        let ad = ServoUrl::parse("https://assets.example/advert.js").unwrap();
++        let token = NetworkDocumentToken::issue();
++        let site = net_traits::pub_domains::Site::from_origin(&page.origin());
++        let context = NetworkClientContext {
++            origin: page.origin(),
++            top_level_site: site.clone(),
++            cross_site: false,
++        };
++        let client = RequestClient {
++            network_worker_token: None,
++            network_document_token: Some(token),
++            document_url: Some(page.clone()),
++            preloaded_resources: Default::default(),
++            policy_container: Default::default(),
++            origin: Origin::Origin(page.origin()),
++            is_nested_browsing_context: false,
++            insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
++            upgrade_insecure_navigations_set: Default::default(),
++            has_trustworthy_ancestor_origin: true,
++            network_partition_key: Some(site),
++        };
++        let mut request = RequestBuilder::new(
++            Some(TEST_WEBVIEW_ID),
++            net_traits::blob_url_store::UrlWithBlobClaim::new(ad.clone(), None),
++            Referrer::NoReferrer,
++        )
++        .client(client)
++        .origin(page.origin())
++        .pipeline_id(Some(TEST_PIPELINE_ID))
++        .destination(net_traits::request::Destination::Script)
++        .build();
++        request.require_network_client = true;
++        let filter = anti_ad_core::AdCore::from_filter_text(
++            "||assets.example/advert.js|$script\n@@||shop.example/checkout|$document",
++        )
++        .unwrap();
++        let mut registry = DocumentPreloads::default();
++        registry.set_document(
++            token,
++            Some(NetworkDocumentContext {
++                file_navigation: None,
++                internal_document_url: None,
++                allows_browser_internals: false,
++                document_url: Some(page.join("/private").unwrap()),
++                webview: TEST_WEBVIEW_ID,
++                pipeline: TEST_PIPELINE_ID,
++                client: context.clone(),
++            }),
++        );
++        let blocked = |registry: &DocumentPreloads, mut request: Request| {
++            assert!(registry.authorize_network_request(&mut request));
++            crate::ad_filter::blocks_request(&filter, &request, &ad)
++        };
++        assert!(blocked(&registry, request.clone()));
++        registry.update_document_url(token, page.join("#cart").unwrap());
++        assert!(!blocked(&registry, request.clone()));
++        registry.update_document_url(token, ad.clone());
++        assert!(blocked(&registry, request.clone()));
++        let worker = NetworkWorkerToken::issue();
++        registry.set_worker(worker, Some(context));
++        let mut worker_request = request;
++        let client = worker_request.client.as_mut().unwrap();
++        client.network_worker_token = Some(worker);
++        client.network_document_token = None;
++        assert!(blocked(&registry, worker_request));
++    }
++
++    #[test]
+     fn preload_belongs_to_one_document_request_and_consumer() {
+         let url = ServoUrl::parse("https://assets.example/resource").unwrap();
+         let owner = NetworkDocumentToken::issue();
+@@ -736,6 +832,7 @@
+         let client = RequestClient {
+             network_worker_token: None,
+             network_document_token: Some(owner),
++            document_url: None,
+             preloaded_resources: Default::default(),
+             policy_container: Default::default(),
+             origin: Origin::Origin(url.origin()),
+@@ -770,6 +867,7 @@
+                 file_navigation: None,
+                 internal_document_url: None,
+                 allows_browser_internals: false,
++                document_url: None,
+                 webview: TEST_WEBVIEW_ID,
+                 pipeline: TEST_PIPELINE_ID,
+                 client: NetworkClientContext {
+diff --git a/components/net/fetch/methods.rs b/components/net/fetch/methods.rs
+--- a/components/net/fetch/methods.rs
++++ b/components/net/fetch/methods.rs
+@@ -586,6 +586,16 @@
+ 
+     let current_url = request.current_url();
+     let current_scheme = current_url.scheme();
++
++    if response.is_none()
++        && context
++            .state
++            .ad_filter
++            .as_ref()
++            .is_some_and(|filter| crate::ad_filter::blocks_request(filter, request, &current_url))
++    {
++        response = Some(Response::network_error(NetworkError::BlockedByFilter));
++    }
+ 
+     // Only offer requests that passed the browser's fetch policy to the embedder.
+     if response.is_none() {
+@@ -903,6 +913,27 @@
+         }
+     }
+ 
++    if request.destination == Destination::Document && target.navigation_observer().is_some() {
++        let actual = response.actual_response_mut();
++        let cosmetics = actual
++            .url()
++            .filter(|url| **url == request.current_url())
++            .and_then(|url| {
++                context
++                    .state
++                    .ad_filter
++                    .as_ref()?
++                    .document_cosmetics(url.as_url())
++            });
++        actual.hide_disclosed_cards = cosmetics.as_ref().is_some_and(|c| c.hide_disclosed_cards);
++        if actual.hide_disclosed_cards {
++            actual
++                .disclosure_labels
++                .clone_from(&context.state.disclosure_labels);
++        }
++        actual.cosmetic_selectors = cosmetics.and_then(|c| c.selectors);
++    }
++
+     if !bind_navigation(target, request, &response, context).await {
+         return Response::network_error(NetworkError::LoadCancelled);
+     }
+diff --git a/components/net/http_cache.rs b/components/net/http_cache.rs
+--- a/components/net/http_cache.rs
++++ b/components/net/http_cache.rs
+@@ -303,6 +303,7 @@
+ /// Metadata about a loaded resource, such as is obtained from HTTP headers.
+ #[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
+ struct CachedMetadata {
++    network_canonical_name: Option<String>,
+     /// Headers
+     #[conditional_malloc_size_of]
+     pub headers: Arc<ParkingLotRwLock<Serde<HeaderMap>>>,
+@@ -797,6 +798,9 @@
+     )?;
+     let resource_timing = ResourceFetchTiming::new(request.timing_type());
+     let mut response = Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
++    response
++        .network_canonical_name
++        .clone_from(&cached_resource.metadata.network_canonical_name);
+     response.headers = cached_headers.clone();
+     response
+         .headers
+@@ -1092,6 +1096,9 @@
+             Response::new(cached_resource.metadata.final_url.clone(), resource_timing);
+ 
+         constructed_response.body = cached_resource.body.clone();
++        constructed_response
++            .network_canonical_name
++            .clone_from(&cached_resource.metadata.network_canonical_name);
+ 
+         constructed_response
+             .status
+@@ -1371,6 +1378,7 @@
+         let expiry = get_response_expiry(response);
+         let stale_while_revalidate = get_stale_while_revalidate(&response.headers);
+         let cacheable_metadata = CachedMetadata {
++            network_canonical_name: response.network_canonical_name.clone(),
+             headers: Arc::new(ParkingLotRwLock::new(Serde(response.headers.clone()))),
+             final_url: metadata.final_url,
+             content_type: metadata.content_type,
+diff --git a/components/net/http_loader.rs b/components/net/http_loader.rs
+--- a/components/net/http_loader.rs
++++ b/components/net/http_loader.rs
+@@ -127,6 +127,8 @@
+     pub private_profile: bool,
+     pub preloaded_resources: SharedPreloadedResources,
+     pub in_flight_keep_alive_records: InFlightKeepAliveBytes,
++    pub ad_filter: Option<anti_ad_core::AdCore>,
++    pub disclosure_labels: Vec<String>,
+     pub hsts_list: RwLock<HstsList>,
+     pub cookie_jar: RwLock<CookieStorage>,
+     pub http_cache: HttpCache,
+@@ -1757,7 +1759,7 @@
+             drop(cache_guard);
+             // A fresh cache hit needs neither DNS nor a transport permission. Never
+             // hold the cache entry's lock while waiting for a user's decision.
+-            let (route, protected) = tokio::select! {
++            let (route, protected, canonical_name) = tokio::select! {
+                 biased;
+                 _ = context.cancellation_listener.clone().cancellation_notified() => return Response::network_error(NetworkError::LoadCancelled),
+                 result = crate::local_network::prepare(http_request, context) => match result {
+@@ -1782,6 +1784,9 @@
+                 protected,
+             )
+             .await;
++            forward_response
++                .network_canonical_name
++                .clone_from(&canonical_name);
+ 
+             let request_key = CacheKey::new(&http_fetch_params.request);
+             let no_store_304 = forward_response.status == StatusCode::NOT_MODIFIED
+@@ -1836,6 +1841,7 @@
+                         protected,
+                     )
+                     .await;
++                    forward_response.network_canonical_name = canonical_name;
+                     if forward_response.status == StatusCode::NOT_MODIFIED {
+                         *done_chan = None;
+                         return Response::network_error(NetworkError::CacheError);
+@@ -2051,6 +2057,17 @@
+                         ),
+                     };
+ 
++                if crate::ad_filter::blocks_resolved_host(
++                    context.state.ad_filter.as_ref(),
++                    http_request,
++                    cached_response
++                        .as_ref()
++                        .and_then(|response| response.network_canonical_name.as_deref()),
++                ) {
++                    *done_chan = None;
++                    *response = Some(Response::network_error(NetworkError::BlockedByFilter));
++                    return guard_result;
++                }
+                 if needs_synchronous_revalidation && request_forbids_storage(http_request) {
+                     // A network response to a no-store request must not freshen the cache.
+                     *done_chan = None;
+diff --git a/components/net/lib.rs b/components/net/lib.rs
+--- a/components/net/lib.rs
++++ b/components/net/lib.rs
+@@ -4,6 +4,7 @@
+ 
+ #![deny(unsafe_code)]
+ 
++mod ad_filter;
+ pub mod async_runtime;
+ pub mod connector;
+ pub mod cookie;
+diff --git a/components/net/local_network.rs b/components/net/local_network.rs
+--- a/components/net/local_network.rs
++++ b/components/net/local_network.rs
+@@ -119,6 +119,7 @@
+     route: NetworkRoute,
+     protected: bool,
+     proxy_dns: bool,
++    canonical_name: Option<String>,
+ }
+ 
+ struct LookupLimits {
+@@ -180,7 +181,7 @@
+     host: String,
+     port: u16,
+     permits: (OwnedSemaphorePermit, SemaphorePermit<'static>),
+-) -> io::Result<Vec<SocketAddr>> {
++) -> io::Result<(Vec<SocketAddr>, Option<String>)> {
+     run_route_work(move || {
+         let _permits = permits;
+         servo_system_resolver::lookup(&host, port)
+@@ -221,10 +222,11 @@
+             route: NetworkRoute::Tunnel(destination),
+             protected: true,
+             proxy_dns: true,
++            canonical_name: None,
+         });
+     }
+-    let addresses = if let Some(ip) = literal {
+-        vec![SocketAddr::new(ip, port)]
++    let (addresses, canonical_name) = if let Some(ip) = literal {
++        (vec![SocketAddr::new(ip, port)], None)
+     } else {
+         let permits = limits.acquire(view).await?;
+         let host = host.to_owned();
+@@ -258,6 +260,7 @@
+             route,
+             protected,
+             proxy_dns: false,
++            canonical_name: if protected { None } else { canonical_name },
+         })
+     })
+     .await
+@@ -266,10 +269,10 @@
+ pub(crate) async fn prepare(
+     request: &Request,
+     context: &FetchContext,
+-) -> Result<(Option<NetworkRoute>, bool), NetworkError> {
++) -> Result<(Option<NetworkRoute>, bool, Option<String>), NetworkError> {
+     let connector = context.state.connection_pools.connector();
+     if !connector.requires_checked_route() {
+-        return Ok((None, false));
++        return Ok((None, false, None));
+     }
+     let url = request.current_url();
+     let host = url.host_str().ok_or(NetworkError::ConnectionFailure)?;
+@@ -287,10 +290,18 @@
+         route,
+         protected,
+         proxy_dns,
++        canonical_name,
+     } = tokio::time::timeout(timeout, lookup)
+         .await
+         .map_err(|_| NetworkError::ConnectionFailure)?
+         .map_err(|_| NetworkError::ConnectionFailure)?;
++    if crate::ad_filter::blocks_resolved_host(
++        context.state.ad_filter.as_ref(),
++        request,
++        canonical_name.as_deref(),
++    ) {
++        return Err(NetworkError::BlockedByFilter);
++    }
+     if protected {
+         let deny = NetworkError::LocalNetworkAccessDenied;
+         let (Some(webview), Some(pipeline)) = (request.target_webview_id, request.pipeline_id)
+@@ -334,7 +345,7 @@
+             return Err(deny);
+         }
+     }
+-    Ok((Some(route), protected))
++    Ok((Some(route), protected, canonical_name))
+ }
+ 
+ #[cfg(test)]
+@@ -400,6 +411,7 @@
+         assert!(!addresses.is_empty());
+         assert!(addresses.iter().all(|addr| addr.port() == 64321));
+         assert!(resolved.protected);
++        assert!(resolved.canonical_name.is_none());
+     }
+ 
+     #[tokio::test]
+@@ -411,6 +423,7 @@
+             route,
+             protected,
+             proxy_dns: unknown,
++            canonical_name,
+         } = tokio::time::timeout(
+             Duration::from_secs(5),
+             resolve(uri.clone(), true, None, &LIMITS),
+@@ -418,6 +431,7 @@
+         .await
+         .unwrap()
+         .unwrap();
++        assert!(canonical_name.is_none());
+         assert_eq!(route, NetworkRoute::Tunnel(uri));
+         assert!(protected && unknown);
+         let literal = tokio::time::timeout(
+diff --git a/components/net/resource_thread.rs b/components/net/resource_thread.rs
+--- a/components/net/resource_thread.rs
++++ b/components/net/resource_thread.rs
+@@ -200,6 +200,8 @@
+     };
+     let (public_tokens, public_token_ports) = blob_channels();
+     let (private_tokens, private_token_ports) = blob_channels();
++    let local_filter_rule_count = Arc::new(std::sync::OnceLock::new());
++    let loaded_rules = local_filter_rule_count.clone();
+     thread::Builder::new()
+         .name("ResourceManager".to_owned())
+         .spawn(move || {
+@@ -215,6 +217,7 @@
+             };
+ 
+             let mut channel_manager = ResourceChannelManager {
++                loaded_rules,
+                 public_manager: manager(public_tokens),
+                 private_manager: manager(private_tokens),
+                 storage_directory,
+@@ -244,10 +247,12 @@
+         .expect("Thread spawning failed");
+     (
+         BrowserResourceThreads {
++            local_filter_rule_count: local_filter_rule_count.clone(),
+             browser: ResourceThreads::new(public_setup_chan),
+             content: ResourceThreads::new(public_content),
+         },
+         BrowserResourceThreads {
++            local_filter_rule_count,
+             browser: ResourceThreads::new(private_setup_chan),
+             content: ResourceThreads::new(private_content),
+         },
+@@ -255,6 +260,7 @@
+ }
+ 
+ struct ResourceChannelManager {
++    loaded_rules: Arc<std::sync::OnceLock<usize>>,
+     public_manager: CoreResourceManager,
+     private_manager: CoreResourceManager,
+     storage_directory: PathBuf,
+@@ -341,10 +347,14 @@
+ 
+     let proxy_connector = ProxyConnector::from_preferences();
+     let override_manager = CertificateErrorOverrideManager::new();
++    let (public_filter, private_filter, disclosure_labels) =
++        crate::ad_filter::load_profile_filters(&storage_directory);
+     let http_state = HttpState {
+         private_profile: false,
+         preloaded_resources: Default::default(),
+         in_flight_keep_alive_records: Default::default(),
++        ad_filter: public_filter,
++        disclosure_labels: disclosure_labels.clone(),
+         hsts_list: RwLock::new(hsts_list),
+         cookie_jar: RwLock::new(cookie_jar),
+         cors_cache: RwLock::new(CorsCache::default()),
+@@ -364,6 +374,8 @@
+         private_profile: true,
+         preloaded_resources: Default::default(),
+         in_flight_keep_alive_records: Default::default(),
++        ad_filter: private_filter,
++        disclosure_labels,
+         hsts_list: RwLock::new(HstsList::default()),
+         cookie_jar: RwLock::new(CookieStorage::new(COOKIES_PER_HOST)),
+         cors_cache: RwLock::new(CorsCache::default()),
+@@ -529,6 +541,13 @@
+             self.ca_certificates.clone(),
+             self.ignore_certificate_errors,
+             embedder_proxy,
++        );
++
++        let _ = self.loaded_rules.set(
++            public_http_state
++                .ad_filter
++                .as_ref()
++                .map_or(0, |core| core.rule_stats().accepted),
+         );
+ 
+         let mut public_controls = RequestControls::default();
+@@ -1005,6 +1024,16 @@
+                     .unwrap()
+                     .set_controller(token, route);
+             },
++            CoreResourceMsg::UpdateNetworkDocumentUrl(token, url, ready) => {
++                http_state
++                    .preloaded_resources
++                    .lock()
++                    .unwrap()
++                    .update_document_url(token, url);
++                if let Some(ready) = ready {
++                    let _ = ready.send(());
++                }
++            },
+             CoreResourceMsg::RevokeDocumentResources(token) => {
+                 self.filemanager
+                     .revoke_client(net_traits::filemanager_thread::BlobClient::Document(token));
+diff --git a/components/net/system_resolver.rs b/components/net/system_resolver.rs
+--- a/components/net/system_resolver.rs
++++ b/components/net/system_resolver.rs
+@@ -7,6 +7,9 @@
+ use std::io;
+ use std::path::PathBuf;
+ use std::process::Stdio;
++#[cfg(target_os = "android")]
++use std::sync::OnceLock;
++#[cfg(not(target_os = "android"))]
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use std::time::Duration;
+ 
+@@ -20,15 +23,48 @@
+ const MAX_IDLE_WORKERS: usize = 4;
+ const IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+ 
++#[cfg(not(target_os = "android"))]
+ static ENABLED: AtomicBool = AtomicBool::new(false);
+ static IDLE: Mutex<Vec<oneshot::Sender<Query>>> = Mutex::new(Vec::new());
+ 
+ /// Call only from an executable which dispatches [`WORKER_ARGUMENT`] to [`run_worker`].
++#[cfg(not(target_os = "android"))]
+ pub fn enable_for_current_executable() {
+     ENABLED.store(true, Ordering::Relaxed);
+ }
+ 
++#[cfg(target_os = "android")]
++static ANDROID_HELPER: OnceLock<PathBuf> = OnceLock::new();
++
++/// The embedder supplies the installer-owned ApplicationInfo.nativeLibraryDir.
++#[cfg(target_os = "android")]
++pub fn enable_for_android(directory: &std::path::Path) -> io::Result<bool> {
++    use std::os::unix::fs::PermissionsExt;
++    if !directory.is_absolute() {
++        return Err(io::Error::other("invalid native library directory"));
++    }
++    if !servo_system_resolver::android::supports_network_binding() {
++        return Ok(false);
++    }
++    let helper = directory.join("libsecro_dns.so");
++    let meta = match helper.symlink_metadata() {
++        Ok(meta) => meta,
++        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
++        Err(error) => return Err(error),
++    };
++    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
++        return Err(io::Error::other("invalid installed DNS helper"));
++    }
++    if ANDROID_HELPER.get_or_init(|| helper.clone()) != &helper {
++        return Err(io::Error::other("installed DNS helper changed"));
++    }
++    Ok(true)
++}
++
+ pub(super) fn enabled() -> bool {
++    #[cfg(target_os = "android")]
++    return ANDROID_HELPER.get().is_some();
++    #[cfg(not(target_os = "android"))]
+     ENABLED.load(Ordering::Relaxed)
+ }
+ 
+@@ -169,7 +205,12 @@
+         }
+         #[cfg(target_os = "linux")]
+         let executable = Ok(PathBuf::from("/proc/self/exe"));
+-        #[cfg(not(target_os = "linux"))]
++        #[cfg(target_os = "android")]
++        let executable = ANDROID_HELPER
++            .get()
++            .cloned()
++            .ok_or_else(|| io::Error::other("DNS helper unavailable"));
++        #[cfg(not(any(target_os = "android", target_os = "linux")))]
+         let executable: io::Result<PathBuf> = std::env::current_exe();
+         tokio::spawn(serve(query, executable.map(Command::new)));
+         break;
+diff --git a/components/net/tests/disk_cache_lifecycle.rs b/components/net/tests/disk_cache_lifecycle.rs
+--- a/components/net/tests/disk_cache_lifecycle.rs
++++ b/components/net/tests/disk_cache_lifecycle.rs
+@@ -21,6 +21,7 @@
+     .client(RequestClient {
+         network_worker_token: None,
+         network_document_token: None,
++        document_url: None,
+         preloaded_resources: Default::default(),
+         policy_container: Default::default(),
+         origin: Origin::Origin(url.origin()),
+@@ -81,6 +82,7 @@
+         aborted: response.aborted.clone(),
+         awaiting_body: Arc::default(),
+         metadata: CachedMetadata {
++            network_canonical_name: None,
+             headers: Arc::new(ParkingLotRwLock::new(Serde(HeaderMap::new()))),
+             final_url: url.clone(),
+             content_type: None,
+@@ -262,6 +264,31 @@
+     assert!(disk.get(&key, |_| ()).await.is_some());
+     older.store(entry()).await;
+     assert!(disk.get(&key, |_| ()).await.is_none());
++}
++
++#[tokio::test]
++async fn disk_cache_preserves_the_terminal_name_for_filtering_after_restart() {
++    let directory = tempfile::tempdir().unwrap();
++    let key = key("https://example.test/resource");
++    let contents = entry();
++    contents.write().await[0].metadata.network_canonical_name =
++        Some("paid.example.invalid".to_owned());
++    {
++        let disk = DiskCache::new(directory.path().to_owned()).unwrap();
++        disk.queue_write(key.clone(), disk.generation())
++            .unwrap()
++            .store(contents)
++            .await;
++    }
++    let reopened = DiskCache::new(directory.path().to_owned()).unwrap();
++    let entries = reopened.get(&key, |entries| entries).await.unwrap();
++    assert_eq!(
++        entries.read().await[0]
++            .metadata
++            .network_canonical_name
++            .as_deref(),
++        Some("paid.example.invalid")
++    );
+ }
+ 
+ #[tokio::test]
+@@ -614,7 +641,7 @@
+ 
+     let db = rusqlite::Connection::open(path.join("cache.sqlite3")).unwrap();
+     db.execute(
+-        "INSERT INTO disk_cache VALUES ('v9|https|example.test|https://example.test/old', X'01', 1, 0)",
++        "INSERT INTO disk_cache VALUES ('v8|https|example.test|https://example.test/old', X'01', 1, 0)",
+         [],
+     ).unwrap();
+     drop(db);
+@@ -645,7 +672,7 @@
+     let db = rusqlite::Connection::open(path.join("cache.sqlite3")).unwrap();
+     let old_rows: i64 = db
+         .query_row(
+-            "SELECT COUNT(*) FROM disk_cache WHERE key GLOB 'v9|*'",
++            "SELECT COUNT(*) FROM disk_cache WHERE key GLOB 'v8|*'",
+             [],
+             |row| row.get(0),
+         )
+diff --git a/components/net/tests/fetch.rs b/components/net/tests/fetch.rs
+--- a/components/net/tests/fetch.rs
++++ b/components/net/tests/fetch.rs
+@@ -507,6 +507,7 @@
+     request.client = Some(net_traits::request::RequestClient {
+         network_worker_token: None,
+         network_document_token: None,
++        document_url: None,
+         preloaded_resources: Default::default(),
+         policy_container: Default::default(),
+         origin: request.origin.clone(),
+@@ -1862,6 +1863,186 @@
+ }
+ 
+ #[test]
++fn local_filter_enforces_rules_before_response_interception() {
++    use net_traits::request::{InsecureRequestsPolicy, Origin, RequestClient};
++
++    let (proxy, requests) = create_generic_embedder_proxy_and_receiver();
++    let mut context = new_fetch_context(None, Some(proxy), None);
++    Arc::get_mut(&mut context.state).unwrap().ad_filter = Some(
++        anti_ad_core::AdCore::from_filter_text(concat!(
++            include_str!("../../../../../ports/blanche/tests/fixtures/rules.txt"),
++            "\n",
++            "||blocked.example^$script\n|wss://socket.example/ads$websocket\n@@||blocked.example/keep.js|$script\n@@||shop.example/checkout|$document",
++        )).unwrap(),
++    );
++    let (stop, stopped) = unbounded::<()>();
++    let (delivered, intercepted) = unbounded();
++    let responder = std::thread::spawn(move || {
++        loop {
++            crossbeam_channel::select! {
++                recv(stopped) -> _ => break,
++                recv(requests) -> event => {
++                    let Ok(net::embedder::NetToEmbedderMsg::WebResourceRequested(_, request, sender)) = event else { break };
++                    delivered.send(request.url.clone()).unwrap();
++                    let response = embedder_traits::WebResourceResponse::new(request.url.into_url());
++                    sender.send(embedder_traits::WebResourceResponseMsg::Start(response)).unwrap();
++                    sender.send(embedder_traits::WebResourceResponseMsg::FinishLoad).unwrap();
++                }
++            }
++        }
++    });
++    let source = ServoUrl::parse("https://shop.example/").unwrap();
++    // Include an advisory-only target and page and request exceptions in the same fetch path.
++    for (target, page, has_client, destination, method, blocked) in [
++        (
++            "https://search.test/ads/system/header-bidding.js?v=1",
++            Some("/"),
++            true,
++            Destination::Script,
++            Method::GET,
++            true,
++        ),
++        (
++            "https://content.adnet.test/placement.core.2.js",
++            Some("/checkout"),
++            true,
++            Destination::Script,
++            Method::GET,
++            false,
++        ),
++        (
++            "https://search.test/ads/system/context.js",
++            Some("/"),
++            true,
++            Destination::Script,
++            Method::GET,
++            false,
++        ),
++        (
++            "https://blocked.example/ad.js",
++            Some("/"),
++            true,
++            Destination::Script,
++            Method::GET,
++            true,
++        ),
++        (
++            "https://blocked.example/ad.js",
++            Some("/checkout"),
++            true,
++            Destination::Script,
++            Method::GET,
++            false,
++        ),
++        (
++            "https://blocked.example/keep.js",
++            Some("/"),
++            true,
++            Destination::Script,
++            Method::GET,
++            false,
++        ),
++        (
++            "https://blocked.example/ad.js",
++            None,
++            true,
++            Destination::Script,
++            Method::GET,
++            false,
++        ),
++        (
++            "https://blocked.example/ad.js",
++            Some("/"),
++            false,
++            Destination::Script,
++            Method::GET,
++            false,
++        ),
++        (
++            "https://blocked.example/ad.js",
++            Some("/"),
++            true,
++            Destination::Document,
++            Method::GET,
++            false,
++        ),
++        (
++            "https://blocked.example/ad.js",
++            Some("/"),
++            true,
++            Destination::Script,
++            Method::POST,
++            false,
++        ),
++        (
++            "https://ads.unknown.invalid/banner/pixel",
++            Some("/"),
++            true,
++            Destination::Image,
++            Method::GET,
++            false,
++        ),
++        (
++            "https://socket.example/ads",
++            Some("/"),
++            true,
++            Destination::None,
++            Method::GET,
++            true,
++        ),
++    ] {
++        let url = ServoUrl::parse(target).unwrap();
++        let mut builder = RequestBuilder::new(
++            Some(TEST_WEBVIEW_ID),
++            UrlWithBlobClaim::new(url.clone(), None),
++            Referrer::ReferrerUrl(source.clone()),
++        )
++        .origin(source.origin())
++        .method(method)
++        .destination(destination)
++        .mode(RequestMode::NoCors)
++        .policy_container(Default::default());
++        if destination == Destination::None {
++            builder = builder.mode(RequestMode::WebSocket {
++                protocols: vec![],
++                original_url: ServoUrl::parse("ws://socket.example/ads").unwrap(),
++            });
++        }
++        if has_client {
++            builder = builder.client(RequestClient {
++                network_worker_token: None,
++                network_document_token: None,
++                document_url: page.map(|path| source.join(path).unwrap()),
++                origin: Origin::Origin(source.origin()),
++                preloaded_resources: Default::default(),
++                policy_container: Default::default(),
++                is_nested_browsing_context: false,
++                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
++                upgrade_insecure_navigations_set: Default::default(),
++                has_trustworthy_ancestor_origin: true,
++                network_partition_key: None,
++            });
++        }
++        // The matcher and embedder both receive the current redirect target.
++        let request = builder
++            .url_list(vec![
++                UrlWithBlobClaim::new(source.clone(), None),
++                UrlWithBlobClaim::new(url.clone(), None),
++            ])
++            .build();
++        let response = fetch_with_context(request, &mut context);
++        assert_eq!(
++            response.get_network_error(),
++            blocked.then_some(&NetworkError::BlockedByFilter),
++            "{target} {page:?}"
++        );
++        assert_eq!(intercepted.try_recv().ok(), (!blocked).then_some(url));
++    }
++    stop.send(()).unwrap();
++    responder.join().unwrap();
++}
++
++#[test]
+ fn cancelling_a_paused_embedder_response_finishes_fetch() {
+     let (proxy, requests) = create_generic_embedder_proxy_and_receiver();
+     let mut context = new_fetch_context(None, Some(proxy), None);
+diff --git a/components/net/tests/http_loader.rs b/components/net/tests/http_loader.rs
+--- a/components/net/tests/http_loader.rs
++++ b/components/net/tests/http_loader.rs
+@@ -183,6 +183,86 @@
+ }
+ 
+ #[test]
++fn cached_delegated_hosts_obey_the_current_rule_and_url_exception() {
++    use net_traits::request::{InsecureRequestsPolicy, Origin, RequestClient};
++    use net_traits::{ResourceFetchTiming, ResourceTimingType};
++
++    let page = ServoUrl::parse("https://assets.shop.example/news").unwrap();
++    let mut context = new_fetch_context(None, None, None);
++    Arc::get_mut(&mut context.state).unwrap().ad_filter = Some(
++        anti_ad_core::AdCore::from_filter_text(
++            "||paid.example.invalid^$script,third-party\n@@||assets.shop.example/keep.js$script",
++        )
++        .unwrap(),
++    );
++    for (path, expected_block) in [("banner.js", true), ("keep.js", false)] {
++        let url = page.join(path).unwrap();
++        let build = |mode| {
++            RequestBuilder::new(
++                Some(TEST_WEBVIEW_ID),
++                UrlWithBlobClaim::for_url(url.clone()).unwrap(),
++                Referrer::NoReferrer,
++            )
++            .mode(RequestMode::SameOrigin)
++            .cache_mode(mode)
++            .destination(Destination::Script)
++            .origin(page.origin())
++            .pipeline_id(Some(TEST_PIPELINE_ID))
++            .client(RequestClient {
++                network_worker_token: None,
++                network_document_token: None,
++                document_url: Some(page.clone()),
++                origin: Origin::Origin(page.origin()),
++                policy_container: Default::default(),
++                preloaded_resources: Default::default(),
++                is_nested_browsing_context: false,
++                insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
++                upgrade_insecure_navigations_set: Default::default(),
++                has_trustworthy_ancestor_origin: true,
++                network_partition_key: None,
++            })
++            .build()
++        };
++        let mut response = Response::new(
++            url.clone(),
++            ResourceFetchTiming::new(ResourceTimingType::Resource),
++        );
++        response.network_canonical_name = Some("paid.example.invalid".into());
++        let wire = postcard::to_allocvec(&response).unwrap();
++        assert!(
++            !wire
++                .windows(b"paid.example.invalid".len())
++                .any(|part| part == b"paid.example.invalid")
++        );
++        let decoded: Response = postcard::from_bytes(&wire).unwrap();
++        assert!(decoded.network_canonical_name.is_none());
++        *response.body.lock() = ResponseBody::Done(b"fixture".to_vec());
++        response.headers.insert(
++            header::CACHE_CONTROL,
++            HeaderValue::from_static("max-age=3600"),
++        );
++        spawn_blocking_task(
++            context
++                .state
++                .http_cache
++                .store(&build(CacheMode::Default), &response),
++        );
++        let cached = fetch_with_context(build(CacheMode::OnlyIfCached), &mut context);
++        if expected_block {
++            assert_eq!(
++                cached.get_network_error(),
++                Some(&NetworkError::BlockedByFilter)
++            );
++        } else {
++            assert_eq!(
++                *cached.actual_response().body.lock(),
++                ResponseBody::Done(b"fixture".to_vec())
++            );
++        }
++    }
++}
++
++#[test]
+ fn sandboxed_top_level_navigation_rejects_enforced_opener_policy() {
+     use content_security_policy::sandboxing_directive::SandboxingFlagSet;
+     use net_traits::{ChannelFetchTaskTarget, NavigationObserver};
+@@ -257,6 +337,74 @@
+         );
+     }
+     server.close();
++}
++
++#[test]
++fn network_filter_selects_a_masked_navigation_for_a_blocked_iframe() {
++    use net_traits::request::{InsecureRequestsPolicy, Origin, RequestClient};
++    use net_traits::{
++        ChannelFetchTaskTarget, NavigationHandoff, NavigationObserver, NavigationReady,
++    };
++    use servo_base::generic_channel::{self, GenericCallback};
++
++    let site = ServoUrl::parse("https://shop.example/").unwrap();
++    let target = ServoUrl::parse("https://paid.example.invalid/banner/").unwrap();
++    let request = RequestBuilder::new(
++        Some(TEST_WEBVIEW_ID),
++        UrlWithBlobClaim::for_url(target.clone()).unwrap(),
++        Referrer::NoReferrer,
++    )
++    .mode(RequestMode::Navigate)
++    .destination(Destination::IFrame)
++    .pipeline_id(Some(TEST_PIPELINE_ID))
++    .origin(site.origin())
++    .client(RequestClient {
++        network_worker_token: None,
++        network_document_token: None,
++        document_url: Some(site.clone()),
++        origin: Origin::Origin(site.origin()),
++        preloaded_resources: Default::default(),
++        policy_container: Default::default(),
++        is_nested_browsing_context: true,
++        insecure_requests_policy: InsecureRequestsPolicy::DoNotUpgrade,
++        upgrade_insecure_navigations_set: Default::default(),
++        has_trustworthy_ancestor_origin: true,
++        network_partition_key: None,
++    })
++    .build();
++    let mut context = new_fetch_context(None, None, None);
++    Arc::get_mut(&mut context.state).unwrap().ad_filter = Some(
++        anti_ad_core::AdCore::from_filter_text("||paid.example.invalid^$subdocument").unwrap(),
++    );
++    let (signalled, ready) = unbounded();
++    let select = GenericCallback::new(move |r| signalled.send(r.unwrap()).unwrap()).unwrap();
++    let (sender, _receipt) = generic_channel::channel().unwrap();
++    let mut listener = ChannelFetchTaskTarget {
++        sender: GenericCallback::new(|_| {}).unwrap(),
++        navigation_result: Some(NavigationObserver {
++            sender,
++            handoff: Some(NavigationHandoff::new(select)),
++            ancestors: vec![],
++            target_sandbox_flags: Default::default(),
++        }),
++        expect_backpressure: false,
++    };
++    let fetch = std::thread::spawn(move || {
++        net::async_runtime::spawn_blocking_task(async move {
++            methods::fetch(request, &mut listener, &context).await
++        })
++    });
++    let selected: NavigationReady = ready.recv_timeout(Duration::from_secs(10)).unwrap();
++    assert_eq!(selected.url, target);
++    assert!(selected.filtered_frame && selected.isolate);
++    selected
++        .bind
++        .send(GenericCallback::new(|_| {}).unwrap())
++        .unwrap();
++    assert!(matches!(
++        fetch.join().unwrap().get_network_error(),
++        Some(NetworkError::BlockedByFilter)
++    ));
+ }
+ 
+ #[test]
+@@ -1029,6 +1177,7 @@
+         .unwrap();
+     assert_eq!(ready.url, final_url);
+     assert!(!ready.isolate);
++    assert!(!ready.filtered_frame);
+     assert!(events.try_recv().is_err());
+     ready.bind.send(final_renderer).unwrap();
+     let response = worker.join().unwrap();
+diff --git a/components/net/tests/main.rs b/components/net/tests/main.rs
+--- a/components/net/tests/main.rs
++++ b/components/net/tests/main.rs
+@@ -115,6 +115,8 @@
+         private_profile: false,
+         preloaded_resources: Default::default(),
+         in_flight_keep_alive_records: Default::default(),
++        ad_filter: None,
++        disclosure_labels: Vec::new(),
+         hsts_list: RwLock::new(net::hsts::HstsList::default()),
+         cookie_jar: RwLock::new(net::cookie_storage::CookieStorage::new(150)),
+         cors_cache: RwLock::new(net::fetch::cors_cache::CorsCache::default()),
+diff --git a/components/net/tests/resource_thread.rs b/components/net/tests/resource_thread.rs
+--- a/components/net/tests/resource_thread.rs
++++ b/components/net/tests/resource_thread.rs
+@@ -886,6 +886,7 @@
+     let client = RequestClient {
+         network_worker_token: Some(owner),
+         network_document_token: None,
++        document_url: None,
+         preloaded_resources: Default::default(),
+         policy_container: Default::default(),
+         origin: Origin::Origin(origin.clone()),
+@@ -1116,6 +1117,7 @@
+         let client = RequestClient {
+             network_worker_token: Some(*token),
+             network_document_token: None,
++            document_url: None,
+             preloaded_resources: Default::default(),
+             policy_container: Default::default(),
+             origin: Origin::Origin(origin.clone()),
+@@ -1291,6 +1293,7 @@
+                 file_navigation: None,
+                 internal_document_url: None,
+                 allows_browser_internals: false,
++                document_url: None,
+                 webview: servo_base::id::TEST_WEBVIEW_ID,
+                 pipeline: TEST_PIPELINE_ID,
+                 client: context.clone(),
+@@ -1354,6 +1357,7 @@
+     .client(RequestClient {
+         network_worker_token: worker_token,
+         network_document_token: (!worker).then_some(token),
++        document_url: None,
+         preloaded_resources: Default::default(),
+         policy_container: Default::default(),
+         origin: Origin::Origin(origin),
+diff --git a/components/paint/painter.rs b/components/paint/painter.rs
+--- a/components/paint/painter.rs
++++ b/components/paint/painter.rs
+@@ -631,6 +631,7 @@
+                 let pipeline_id = item.pipeline.into();
+                 let external_scroll_id = ExternalScrollId(item.tag.0, item.pipeline);
+                 PaintHitTestResult {
++                    filtered_frame: item.tag.1 == paint_api::display_list::FILTERED_FRAME_HIT,
+                     pipeline_id,
+                     point_in_viewport: Point2D::from_untyped(item.point_in_viewport.to_untyped()),
+                     external_scroll_id,
+@@ -1558,8 +1559,12 @@
+             self.webrender_document,
+             last_mouse_move_position,
+         )
+-        .first()
+-        .cloned() else {
++        .into_iter()
++        .find(|hit| {
++            self.webview_renderers
++                .values()
++                .any(|view| view.accepts_pointer_input(hit.pipeline_id))
++        }) else {
+             return;
+         };
+ 
+diff --git a/components/paint/pipeline_details.rs b/components/paint/pipeline_details.rs
+--- a/components/paint/pipeline_details.rs
++++ b/components/paint/pipeline_details.rs
+@@ -5,13 +5,13 @@
+ use std::collections::VecDeque;
+ 
+ use euclid::Scale;
+-use paint_api::display_list::{PaintTimingInfo, ScrollTree};
++use paint_api::display_list::{IFrameSurface, PaintTimingInfo, ScrollTree};
+ use paint_api::{CompositionPipeline, PipelineExitSource};
+ use rustc_hash::FxHashMap;
+ use servo_base::Epoch;
+-use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId, ScrollTreeNodeId};
++use servo_base::id::{ContainerTimingID, LCPCandidateID, PipelineId};
+ use style_traits::CSSPixel;
+-use webrender_api::units::{DevicePixel, LayoutRect};
++use webrender_api::units::DevicePixel;
+ use webrender_api::{Epoch as WebRenderEpoch, PipelineId as WebRenderPipelineId};
+ 
+ use crate::painter::PaintMetricState;
+@@ -27,10 +27,10 @@
+     /// The ids of the child pipelines for this pipeline.
+     pub children: Vec<PipelineId>,
+ 
+-    /// A map of `<iframe>` [`PipelineId`]s to their rectangle and containing [`ScrollTreeNodeId`].
++    /// A map of `<iframe>` [`PipelineId`]s to their geometry and pointer input policy.
+     /// This can be used to translate from coordinates within an `<iframe>` to root WebView
+     /// coordinates.
+-    pub iframes: FxHashMap<WebRenderPipelineId, (ScrollTreeNodeId, LayoutRect)>,
++    pub iframes: FxHashMap<WebRenderPipelineId, IFrameSurface>,
+ 
+     /// Whether animations are running
+     pub animations_running: bool,
+@@ -113,7 +113,7 @@
+     pub(crate) fn install_new_scroll_tree_and_iframes(
+         &mut self,
+         new_scroll_tree: ScrollTree,
+-        iframes: FxHashMap<WebRenderPipelineId, (ScrollTreeNodeId, LayoutRect)>,
++        iframes: FxHashMap<WebRenderPipelineId, IFrameSurface>,
+     ) {
+         let old_scroll_offsets = self.scroll_tree.scroll_offsets();
+         self.scroll_tree = new_scroll_tree;
+diff --git a/components/paint/webview_renderer.rs b/components/paint/webview_renderer.rs
+--- a/components/paint/webview_renderer.rs
++++ b/components/paint/webview_renderer.rs
+@@ -20,7 +20,7 @@
+     DEFAULT_PAGE_ZOOM, MAX_PAGE_ZOOM, MIN_PAGE_ZOOM, ViewportDescription,
+ };
+ use paint_api::{PipelineExitSource, SendableFrameTree, WebViewTrait};
+-use rustc_hash::FxHashMap;
++use rustc_hash::{FxHashMap, FxHashSet};
+ use servo_base::id::{PipelineId, WebViewId};
+ use servo_constellation_traits::{
+     EmbedderToConstellationMessage, ScrollStateUpdate, WindowSizeType,
+@@ -53,6 +53,58 @@
+     /// The kind of input that originated this scroll. `Touch` respects `touch-action`
+     /// restrictions; `InputEvents` (mouse wheel, keyboard) does not.
+     pub scroll_type: ScrollType,
++}
++
++#[derive(PartialEq)]
++enum InputDispatch {
++    Forwarded,
++    Masked,
++    NoTarget,
++}
++
++/// Keep an interaction that started over a mask out of the page until release,
++/// even if a scroll or navigation has replaced the frame under the pointer.
++#[derive(Default)]
++struct MaskedInput {
++    touches: FxHashSet<embedder_traits::TouchId>,
++    buttons: FxHashSet<embedder_traits::MouseButton>,
++}
++
++impl MaskedInput {
++    fn consumes(&mut self, event: &InputEvent, over_mask: bool) -> bool {
++        use embedder_traits::MouseButtonAction;
++        match event {
++            InputEvent::Touch(touch) => match touch.event_type {
++                TouchEventType::Down => {
++                    if over_mask {
++                        self.touches.insert(touch.touch_id);
++                        true
++                    } else {
++                        self.touches.remove(&touch.touch_id);
++                        false
++                    }
++                },
++                TouchEventType::Move => over_mask || self.touches.contains(&touch.touch_id),
++                TouchEventType::Up | TouchEventType::Cancel => {
++                    self.touches.remove(&touch.touch_id) || over_mask
++                },
++            },
++            InputEvent::MouseButton(button) => match button.action {
++                MouseButtonAction::Down if over_mask => {
++                    self.buttons.insert(button.button);
++                    true
++                },
++                MouseButtonAction::Down => {
++                    self.buttons.remove(&button.button);
++                    false
++                },
++                MouseButtonAction::Up => self.buttons.remove(&button.button) || over_mask,
++            },
++            InputEvent::MouseMove(_) => over_mask || !self.buttons.is_empty(),
++            InputEvent::Wheel(_) => over_mask,
++            _ => false,
++        }
++    }
+ }
+ 
+ #[derive(Clone, Copy)]
+@@ -106,6 +158,7 @@
+     pending_wheel_events: FxHashMap<InputEventId, WheelEvent>,
+     /// Touch input state machine
+     touch_handler: TouchHandler,
++    masked_input: MaskedInput,
+     /// "Desktop-style" zoom that resizes the viewport to fit the window.
+     pub page_zoom: Scale<f32, CSSPixel, DeviceIndependentPixel>,
+     /// "Mobile-style" zoom that does not reflow the page. When there is no [`PinchZoom`] a
+@@ -158,6 +211,7 @@
+             rect,
+             pipelines: Default::default(),
+             touch_handler: TouchHandler::new(webview_id),
++            masked_input: MaskedInput::default(),
+             pending_scroll_zoom_events: Default::default(),
+             pending_wheel_events: Default::default(),
+             page_zoom: DEFAULT_PAGE_ZOOM,
+@@ -175,11 +229,17 @@
+     }
+ 
+     fn hit_test(&self, webrender_api: &RenderApi, point: DevicePoint) -> Vec<PaintHitTestResult> {
+-        Painter::hit_test_at_point_with_api_and_document(
++        let mut hits = Painter::hit_test_at_point_with_api_and_document(
+             webrender_api,
+             self.webrender_document,
+             point,
+-        )
++        );
++        hits.retain(|hit| self.accepts_pointer_input(hit.pipeline_id));
++        hits
++    }
++
++    pub(crate) fn accepts_pointer_input(&self, pipeline: PipelineId) -> bool {
++        iframe_ancestors_accept_input(&self.pipelines, self.root_pipeline_id, pipeline)
+     }
+ 
+     pub(crate) fn animation_callbacks_running(&self) -> bool {
+@@ -415,7 +475,7 @@
+         &mut self,
+         render_api: &RenderApi,
+         event: InputEventAndId,
+-    ) -> bool {
++    ) -> InputDispatch {
+         let event_point = event
+             .event
+             .point()
+@@ -428,21 +488,15 @@
+             })
+         );
+         let hit_test_result = match event_point {
+-            Some(point) => {
+-                let hit_test_result = match event.event {
+-                    InputEvent::Touch(_) => self.touch_handler.get_hit_test_result_cache_value(),
+-                    _ => None,
+-                }
+-                .or_else(|| self.hit_test(render_api, point).into_iter().nth(0));
+-                if hit_test_result.is_none() {
+-                    warn!("Empty hit test result for input event, ignoring.");
+-                    return false;
+-                }
+-                hit_test_result
+-            },
++            Some(point) => match event.event {
++                InputEvent::Touch(_) if !is_touch_down => {
++                    self.touch_handler.get_hit_test_result_cache_value()
++                },
++                _ => None,
++            }
++            .or_else(|| self.hit_test(render_api, point).into_iter().next()),
+             None => None,
+         };
+-
+         // For touch-down, capture the hit node's `touch-action` and scrollable
+         // axes from the scroll tree so the pan axis-lock policy can be decided
+         // at pan-start.
+@@ -467,13 +521,24 @@
+             }
+         }
+ 
++        if self.masked_input.consumes(
++            &event.event,
++            hit_test_result
++                .as_ref()
++                .is_some_and(|hit| hit.filtered_frame),
++        ) {
++            return InputDispatch::Masked;
++        }
++        if event_point.is_some() && hit_test_result.is_none() {
++            return InputDispatch::NoTarget;
++        }
+         if let Err(error) = self.embedder_to_constellation_sender.send(
+             EmbedderToConstellationMessage::ForwardInputEvent(self.id, event, hit_test_result),
+         ) {
+             warn!("Sending event to constellation failed ({error:?}).");
+-            false
++            InputDispatch::NoTarget
+         } else {
+-            true
++            InputDispatch::Forwarded
+         }
+     }
+ 
+@@ -492,7 +557,18 @@
+                 .insert(event_and_id.id, wheel_event);
+         }
+ 
+-        self.dispatch_input_event_with_hit_testing(render_api, event_and_id)
++        let id = event_and_id.id;
++        match self.dispatch_input_event_with_hit_testing(render_api, event_and_id) {
++            InputDispatch::Forwarded => true,
++            InputDispatch::Masked => {
++                self.notify_input_event_handled(repaint_reason, id, InputEventResult::empty());
++                false
++            },
++            InputDispatch::NoTarget => {
++                self.pending_wheel_events.remove(&id);
++                false
++            },
++        }
+     }
+ 
+     fn send_touch_event(
+@@ -514,13 +590,24 @@
+ 
+         // We only post-process events that are actually cancelable. Uncancelable ones
+         // are processed immediately and can be ignored once they have been sent to the
+-        // Constellation. Moves within the slop are not post-processed either.
+-        if cancelable && !suppressed && result {
++        // Constellation.
++        if result == InputDispatch::Masked && cancelable {
++            let sequence_id = self.touch_handler.current_sequence_id;
++            self.touch_handler.prevent_click(sequence_id);
++            self.on_touch_event_processed(
++                PendingTouchInputEvent {
++                    sequence_id,
++                    touch_id: event.touch_id,
++                    event_type,
++                },
++                InputEventResult::empty(),
++            );
++        } else if cancelable && !suppressed && result == InputDispatch::Forwarded {
+             self.touch_handler
+                 .add_pending_touch_input_event(id, event.touch_id, event_type);
+         }
+ 
+-        result
++        result == InputDispatch::Forwarded
+     }
+ 
+     pub(crate) fn on_touch_event(
+@@ -1013,6 +1100,7 @@
+         };
+ 
+         let hit_test_result = PaintHitTestResult {
++            filtered_frame: false,
+             pipeline_id: root_pipeline_id,
+             // It's difficult to get a good value for this as it needs to be piped
+             // all the way through script and back here.
+@@ -1266,17 +1354,15 @@
+             else {
+                 break;
+             };
+-            let Some((iframe_spatial_node, iframe_rect)) =
+-                parent_details.iframes.get(&(pipeline_id.into()))
+-            else {
++            let Some(iframe) = parent_details.iframes.get(&(pipeline_id.into())) else {
+                 break;
+             };
+ 
+             let pipeline_transform = &parent_details
+                 .scroll_tree
+-                .cumulative_node_to_root_transform(*iframe_spatial_node);
++                .cumulative_node_to_root_transform(iframe.spatial_node);
+             transform = transform
+-                .then_translate(iframe_rect.top_left().to_vector())
++                .then_translate(iframe.rect.top_left().to_vector())
+                 .then(pipeline_transform);
+ 
+             pipeline_id = parent_pipeline_id;
+@@ -1298,3 +1384,151 @@
+ 
+ #[derive(Clone, Copy, Debug, PartialEq)]
+ pub struct UnknownWebView(pub WebViewId);
++
++fn iframe_ancestors_accept_input(
++    pipelines: &FxHashMap<PipelineId, PipelineDetails>,
++    root: Option<PipelineId>,
++    mut target: PipelineId,
++) -> bool {
++    // The bound also terminates stale or inconsistent frame trees.
++    for _ in 0..=pipelines.len() {
++        if Some(target) == root {
++            return true;
++        }
++        let Some(parent_id) = pipelines
++            .get(&target)
++            .and_then(|details| details.parent_pipeline_id)
++        else {
++            return false;
++        };
++        let Some(parent) = pipelines.get(&parent_id) else {
++            return false;
++        };
++        if !parent
++            .iframes
++            .get(&target.into())
++            .is_some_and(|frame| frame.accepts_pointer_input)
++        {
++            return false;
++        }
++        target = parent_id;
++    }
++    false
++}
++
++#[cfg(test)]
++mod mask_tests {
++    use embedder_traits::{
++        MouseButton, MouseButtonAction, MouseButtonEvent, TouchId, TouchPointerType,
++    };
++
++    use super::*;
++
++    fn point() -> WebViewPoint {
++        WebViewPoint::Device(DevicePoint::zero())
++    }
++
++    #[test]
++    fn a_pointer_transparent_iframe_excludes_its_whole_subtree_from_hits() {
++        use paint_api::display_list::IFrameSurface;
++        use servo_base::id::{Index, TEST_PIPELINE_ID};
++        let root = TEST_PIPELINE_ID;
++        let id = |index| PipelineId {
++            index: Index::new(index).unwrap(),
++            ..root
++        };
++        let outer = id(42);
++        let nested = id(43);
++        let mut tree = FxHashMap::default();
++        for (child, parent) in [(root, None), (outer, Some(root)), (nested, Some(outer))] {
++            let mut details = PipelineDetails::new();
++            details.parent_pipeline_id = parent;
++            tree.insert(child, details);
++            if let Some(parent) = parent {
++                tree.get_mut(&parent).unwrap().iframes.insert(
++                    child.into(),
++                    IFrameSurface {
++                        spatial_node: Default::default(),
++                        rect: Default::default(),
++                        accepts_pointer_input: true,
++                    },
++                );
++            }
++        }
++        assert!(iframe_ancestors_accept_input(&tree, Some(root), nested));
++        tree.get_mut(&root)
++            .unwrap()
++            .iframes
++            .get_mut(&outer.into())
++            .unwrap()
++            .accepts_pointer_input = false;
++        assert!(!iframe_ancestors_accept_input(&tree, Some(root), outer));
++        assert!(!iframe_ancestors_accept_input(&tree, Some(root), nested));
++        assert!(iframe_ancestors_accept_input(&tree, Some(root), root));
++        assert!(!iframe_ancestors_accept_input(&tree, Some(root), id(44)));
++    }
++
++    #[test]
++    fn vertical_swipes_on_a_mask_keep_scroll_and_suppress_the_tap() {
++        for distance in [-80.0, 80.0] {
++            let mut handler = TouchHandler::new(servo_base::id::TEST_WEBVIEW_ID);
++            let id = TouchId(1);
++            let start = DevicePoint::new(20.0, 120.0);
++            let end = DevicePoint::new(start.x, start.y + distance);
++            handler.on_touch_down(id, start);
++            handler.prevent_click(handler.current_sequence_id);
++            let Some(ScrollZoomEvent::Scroll(ScrollEvent {
++                scroll: Scroll::Delta(delta),
++                point,
++                ..
++            })) = handler.on_touch_move(id, end, 1.0)
++            else {
++                panic!("a vertical drag should scroll");
++            };
++            assert_eq!(point, end);
++            let delta = delta.as_device_vector(euclid::Scale::new(1.0));
++            assert_eq!(delta, DeviceVector2D::new(0.0, -distance));
++            assert!(!handler.on_touch_up(id, end));
++        }
++    }
++
++    #[test]
++    fn masked_touch_stays_private_after_relayout_and_releases_its_identifier() {
++        let touch = |id, kind| {
++            InputEvent::Touch(TouchEvent::new(
++                kind,
++                TouchId(id),
++                point(),
++                TouchPointerType::Touch,
++            ))
++        };
++        let mut input = MaskedInput::default();
++        for end in [TouchEventType::Up, TouchEventType::Cancel] {
++            assert!(input.consumes(&touch(1, TouchEventType::Down), true));
++            assert!(!input.consumes(&touch(2, TouchEventType::Down), false));
++            assert!(input.consumes(&touch(1, TouchEventType::Move), false));
++            assert!(input.consumes(&touch(1, end), false));
++            assert!(!input.consumes(&touch(1, TouchEventType::Down), false));
++            assert!(!input.consumes(&touch(1, TouchEventType::Up), false));
++        }
++    }
++
++    #[test]
++    fn releasing_a_masked_mouse_button_cannot_click_a_new_target() {
++        let mouse =
++            |kind, button| InputEvent::MouseButton(MouseButtonEvent::new(kind, button, point()));
++        let mut input = MaskedInput::default();
++        assert!(input.consumes(&mouse(MouseButtonAction::Down, MouseButton::Primary), true));
++        assert!(input.consumes(
++            &InputEvent::MouseMove(embedder_traits::MouseMoveEvent::new(point())),
++            false
++        ));
++        assert!(!input.consumes(
++            &mouse(MouseButtonAction::Down, MouseButton::Secondary),
++            false
++        ));
++        assert!(input.consumes(&mouse(MouseButtonAction::Up, MouseButton::Primary), false));
++        assert!(!input.consumes(&mouse(MouseButtonAction::Up, MouseButton::Secondary), false));
++        assert!(!input.consumes(&mouse(MouseButtonAction::Down, MouseButton::Primary), false));
++    }
++}
+diff --git a/components/script/dom/document/document.rs b/components/script/dom/document/document.rs
+--- a/components/script/dom/document/document.rs
++++ b/components/script/dom/document/document.rs
+@@ -457,6 +457,8 @@
+     encoding: Cell<&'static Encoding>,
+     has_browsing_context: bool,
+     is_html_document: bool,
++    hide_disclosed_cards: Cell<bool>,
++    disclosure_labels: DomRefCell<Vec<String>>,
+     #[no_trace]
+     activity: Cell<DocumentActivity>,
+     /// <https://html.spec.whatwg.org/multipage/#the-document%27s-address>
+@@ -1179,6 +1181,28 @@
+         self.is_html_document
+     }
+ 
++    pub(crate) fn hide_disclosed_cards(&self) -> bool {
++        self.hide_disclosed_cards.get()
++    }
++
++    pub(crate) fn is_disclosure_label(&self, text: &str) -> bool {
++        text.eq_ignore_ascii_case("advertisement")
++            || self
++                .disclosure_labels
++                .borrow()
++                .iter()
++                .any(|label| label == text)
++    }
++
++    pub(crate) fn set_hide_disclosed_cards(&self, enabled: bool, labels: &[String]) {
++        if enabled {
++            *self.disclosure_labels.borrow_mut() = labels.to_vec();
++        } else {
++            self.disclosure_labels.borrow_mut().clear();
++        }
++        self.hide_disclosed_cards.set(enabled);
++    }
++
+     pub(crate) fn is_xhtml_document(&self) -> bool {
+         self.content_type.matches(APPLICATION, "xhtml+xml")
+     }
+@@ -4515,6 +4539,8 @@
+             // https://dom.spec.whatwg.org/#concept-document-encoding
+             encoding: Cell::new(encoding),
+             is_html_document: is_html_document == IsHTMLDocument::HTMLDocument,
++            hide_disclosed_cards: Cell::new(false),
++            disclosure_labels: Default::default(),
+             activity: Cell::new(activity),
+             tag_map: DomRefCell::new(HashMapTracedValues::new_fx()),
+             tagns_map: DomRefCell::new(HashMapTracedValues::new_fx()),
+diff --git a/components/script/dom/element/element.rs b/components/script/dom/element/element.rs
+--- a/components/script/dom/element/element.rs
++++ b/components/script/dom/element/element.rs
+@@ -128,6 +128,7 @@
+ use crate::dom::bindings::root::{Dom, DomRoot, LayoutDom, MutNullableDom, ToLayout};
+ use crate::dom::bindings::str::DOMString;
+ use crate::dom::bindings::weakref::WeakRef;
++use crate::dom::characterdata::CharacterData;
+ use crate::dom::csp::{CspReporting, InlineCheckType, SourcePosition};
+ use crate::dom::customelementregistry::{
+     CallbackReaction, CustomElementDefinition, CustomElementReaction, CustomElementRegistry,
+@@ -1145,6 +1146,102 @@
+             .set_flag(NodeFlags::HAS_RESOLVED_PRESENTATIONAL_HINTS, false);
+     }
+ 
++    fn is_disclosure_badge_tag(&self) -> bool {
++        self.is_html_element()
++            && matches!(
++                *self.local_name(),
++                local_name!("small") | local_name!("span")
++            )
++    }
++
++    fn has_ad_disclosure(&self, document: &Document) -> bool {
++        if !self.is_disclosure_badge_tag()
++            || self.with_attribute(&ns!(), &LocalName::from("data-role"), |attr| {
++                attr.value().as_ref() == "disclosure"
++            }) != Some(true)
++        {
++            return false;
++        }
++        let is_ad = |text: &str| {
++            if text.len() > 64 {
++                return false;
++            }
++            let text = text.trim();
++            document.is_disclosure_label(text)
++        };
++        if let Some(matches) = self.with_attribute(&ns!(), &LocalName::from("aria-label"), |attr| {
++            is_ad(attr.value().as_ref())
++        }) {
++            return matches;
++        }
++        let mut text = String::new();
++        for (i, child) in self.node.children().enumerate() {
++            let Some(node) = child.downcast::<Text>() else {
++                return false;
++            };
++            let data = node.upcast::<CharacterData>().data();
++            if i >= 8 || data.len() > 64 - text.len() {
++                return false;
++            }
++            text.push_str(&data);
++        }
++        is_ad(&text)
++    }
++
++    fn update_disclosed_card(&self, no_gc: &NoGC, inline_style_changed: bool) {
++        if *self.local_name() != local_name!("article")
++            || !self.is_html_element()
++            || !self.node.is_in_a_document_tree()
++        {
++            return;
++        }
++        let doc = self.owner_document_unrooted(no_gc);
++        if !doc.hide_disclosed_cards() {
++            return;
++        }
++        let hidden = self.node.children().take(64).any(|child| {
++            child
++                .downcast::<Element>()
++                .is_some_and(|element| element.has_ad_disclosure(&doc))
++        });
++        let was_hidden = self
++            .rare_data()
++            .as_ref()
++            .is_some_and(|rare| rare.disclosed_card_style.is_some());
++        if hidden == was_hidden && !(hidden && inline_style_changed) {
++            return;
++        }
++        if hidden {
++            // Keep the author's live declaration block for CSSOM and mutation observers.
++            let lock = doc.style_shared_author_lock();
++            let mut style = self
++                .style_attribute
++                .borrow()
++                .as_ref()
++                .map(|block| block.read_with(&lock.read()).clone())
++                .unwrap_or_default();
++            style.push(
++                PropertyDeclaration::Display(specified::Display::None),
++                Importance::Important,
++            );
++            self.ensure_rare_data(no_gc).disclosed_card_style =
++                Some(ServoArc::new(lock.wrap(style)));
++        } else if let Some(rare) = self.rare_data_mut().as_mut() {
++            rare.disclosed_card_style = None;
++        }
++        self.node.dirty(no_gc, NodeDamage::Other);
++    }
++
++    fn update_disclosure_parent(&self, no_gc: &NoGC) {
++        if self.is_disclosure_badge_tag()
++            && self.node.is_in_a_document_tree()
++            && self.owner_document_unrooted(no_gc).hide_disclosed_cards()
++            && let Some(parent) = self.node.GetParentElement()
++        {
++            parent.update_disclosed_card(no_gc, false);
++        }
++    }
++
+     /// <https://fullscreen.spec.whatwg.org/#fullscreen-element-ready-check>
+     pub(crate) fn fullscreen_element_ready_check(&self) -> bool {
+         // > A fullscreen element ready check for an element element returns true if all of the
+@@ -1695,6 +1792,15 @@
+     pub(crate) fn style_attribute(
+         self,
+     ) -> *const Option<ServoArc<Locked<PropertyDeclarationBlock>>> {
++        if *self.local_name() == local_name!("article") {
++            // Layout reads these fields while mutations on the script thread are excluded.
++            let rare = unsafe { self.unsafe_get().rare_data.borrow_for_layout() };
++            if let Some(rare) = rare.as_ref()
++                && rare.disclosed_card_style.is_some()
++            {
++                return &rare.disclosed_card_style;
++            }
++        }
+         unsafe { (self.unsafe_get()).style_attribute.borrow_for_layout() }
+     }
+ 
+@@ -5304,7 +5410,10 @@
+                     },
+                 }
+             },
+-            local_name!("style") => self.update_style_attribute(cx, attr, mutation),
++            local_name!("style") => {
++                self.update_style_attribute(cx, attr, mutation);
++                self.update_disclosed_card(cx.no_gc(), true);
++            },
+             local_name!("id") => {
+                 // https://dom.spec.whatwg.org/#ref-for-concept-element-attributes-change-ext%E2%91%A2
+                 let id = mutation.new_value(attr).and_then(|value| {
+@@ -5420,6 +5529,10 @@
+             node.dirty(cx.no_gc(), NodeDamage::ContentOrHeritage);
+         }
+ 
++        if attr.namespace() == &ns!() && matches!(&**attr.local_name(), "data-role" | "aria-label")
++        {
++            self.update_disclosure_parent(cx.no_gc());
++        }
+         // Make sure we rev the version even if we didn't dirty the node. If we
+         // don't do this, various attribute-dependent htmlcollections (like those
+         // generated by getElementsByClassName) might become stale.
+@@ -5486,10 +5599,16 @@
+         }
+ 
+         self.register_current_id_and_name_attribute(cx);
++        self.update_disclosed_card(cx.no_gc(), false);
+     }
+ 
+     fn unbind_from_tree(&self, cx: &mut JSContext, context: &UnbindContext) {
+         self.super_type().unwrap().unbind_from_tree(cx, context);
++        if *self.local_name() == local_name!("article")
++            && let Some(rare) = self.rare_data_mut().as_mut()
++        {
++            rare.disclosed_card_style = None;
++        }
+ 
+         // These are the node removal steps from:
+         // <https://html.spec.whatwg.org/multipage/#dom-trees:concept-node-remove-ext>.
+@@ -5569,6 +5688,8 @@
+         if let Some(s) = self.super_type() {
+             s.children_changed(cx, mutation);
+         }
++        self.update_disclosed_card(cx.no_gc(), false);
++        self.update_disclosure_parent(cx.no_gc());
+ 
+         let flags = self.get_selector_flags();
+         if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR) {
+diff --git a/components/script/dom/element/focus.rs b/components/script/dom/element/focus.rs
+--- a/components/script/dom/element/focus.rs
++++ b/components/script/dom/element/focus.rs
+@@ -33,6 +33,9 @@
+         if !node.is_connected()
+             || !self.has_css_layout_box_deprecated(cx)
+             || self.is_actually_disabled()
++            || self
++                .downcast::<crate::dom::types::HTMLIFrameElement>()
++                .is_some_and(|iframe| iframe.is_filtered_frame())
+             || node.is_inert(cx)
+         {
+             return Default::default();
+diff --git a/components/script/dom/globalscope/globalscope.rs b/components/script/dom/globalscope/globalscope.rs
+--- a/components/script/dom/globalscope/globalscope.rs
++++ b/components/script/dom/globalscope/globalscope.rs
+@@ -2360,6 +2360,7 @@
+         RequestClient {
+             network_worker_token: self.resource_threads().worker_token,
+             network_document_token: self.network_document_token(),
++            document_url: None,
+             preloaded_resources: Default::default(),
+             policy_container: self.policy_container(),
+             origin: RequestOrigin::Origin(self.origin().immutable().clone()),
+diff --git a/components/script/dom/html/embedded_content/htmliframeelement.rs b/components/script/dom/html/embedded_content/htmliframeelement.rs
+--- a/components/script/dom/html/embedded_content/htmliframeelement.rs
++++ b/components/script/dom/html/embedded_content/htmliframeelement.rs
+@@ -84,6 +84,8 @@
+     #[no_trace]
+     pipeline_id: Cell<Option<PipelineId>>,
+     #[no_trace]
++    filtered_pipeline: Cell<Option<PipelineId>>,
++    #[no_trace]
+     pending_pipeline_id: Cell<Option<PipelineId>>,
+     #[no_trace]
+     about_blank_pipeline_id: Cell<Option<PipelineId>>,
+@@ -708,7 +710,7 @@
+         &self,
+         cx: &mut JSContext,
+         new_pipeline_id: PipelineId,
+-        reason: UpdatePipelineIdReason,
++        update: script_traits::IFrameUpdate,
+     ) -> bool {
+         // For all updates except the one for the initial blank document,
+         // we need to set the flag back to false because the navigation is complete,
+@@ -718,16 +720,23 @@
+             self.pending_navigation.set(false);
+         }
+         if self.pending_pipeline_id.get() != Some(new_pipeline_id)
+-            && reason == UpdatePipelineIdReason::Navigation
++            && update.reason == UpdatePipelineIdReason::Navigation
+         {
+             return false;
+         }
+ 
+         self.pipeline_id.set(Some(new_pipeline_id));
++        let filtered_pipeline = update.filtered.then_some(new_pipeline_id);
++        if self.filtered_pipeline.replace(filtered_pipeline) != filtered_pipeline {
++            self.upcast::<Node>().add_pending_accessibility_damage(
++                cx.no_gc(),
++                layout_api::AccessibilityDamage::Layout,
++            );
++        }
+ 
+         // Only terminate the load blocker if the pipeline id was updated due to a traversal.
+         // The load blocker will be terminated for a navigation in iframe_load_event_steps.
+-        if reason == UpdatePipelineIdReason::Traversal {
++        if update.reason == UpdatePipelineIdReason::Traversal {
+             let blocker = &self.load_blocker;
+             LoadBlocker::terminate(cx, blocker);
+         }
+@@ -746,6 +755,7 @@
+             browsing_context_id: Cell::new(None),
+             webview_id: Cell::new(None),
+             pipeline_id: Cell::new(None),
++            filtered_pipeline: Cell::new(None),
+             pending_pipeline_id: Cell::new(None),
+             about_blank_pipeline_id: Cell::new(None),
+             sandbox: Default::default(),
+@@ -778,6 +788,11 @@
+     }
+ 
+     #[inline]
++    pub(crate) fn is_filtered_frame(&self) -> bool {
++        self.filtered_pipeline.get().is_some()
++            && self.filtered_pipeline.get() == self.pipeline_id.get()
++    }
++
+     pub(crate) fn pipeline_id(&self) -> Option<PipelineId> {
+         self.pipeline_id.get()
+     }
+@@ -967,6 +982,10 @@
+ }
+ 
+ impl LayoutDom<'_, HTMLIFrameElement> {
++    pub(crate) fn is_filtered_frame(self) -> bool {
++        self.unsafe_get().is_filtered_frame()
++    }
++
+     #[inline]
+     pub(crate) fn pipeline_id(self) -> Option<PipelineId> {
+         (self.unsafe_get()).pipeline_id.get()
+diff --git a/components/script/dom/raredata.rs b/components/script/dom/raredata.rs
+--- a/components/script/dom/raredata.rs
++++ b/components/script/dom/raredata.rs
+@@ -64,6 +64,12 @@
+ #[derive(Default, JSTraceable, MallocSizeOf)]
+ #[cfg_attr(crown, crown::unrooted_must_root_lint::must_root)]
+ pub(crate) struct ElementRareData {
++    /// Effective inline declarations used only by layout while this card is suppressed.
++    #[no_trace]
++    #[conditional_malloc_size_of]
++    pub(crate) disclosed_card_style: Option<
++        servo_arc::Arc<style::shared_lock::Locked<style::properties::PropertyDeclarationBlock>>,
++    >,
+     /// <https://dom.spec.whatwg.org/#dom-element-shadowroot>
+     /// The ShadowRoot this element is host of.
+     pub(crate) shadow_root: Option<Dom<ShadowRoot>>,
+diff --git a/components/script/dom/serviceworker/serviceworker_manager.rs b/components/script/dom/serviceworker/serviceworker_manager.rs
+--- a/components/script/dom/serviceworker/serviceworker_manager.rs
++++ b/components/script/dom/serviceworker/serviceworker_manager.rs
+@@ -989,6 +989,7 @@
+             return;
+         };
+         client.preloaded_resources.clear();
++        client.document_url = None;
+         startup.worker_load_origin.referrer_url = Some(job.referrer.clone());
+         startup.worker_load_origin.referrer_policy = client.policy_container.get_referrer_policy();
+         startup.creator_client = client;
+diff --git a/components/script/dom/servoparser/mod.rs b/components/script/dom/servoparser/mod.rs
+--- a/components/script/dom/servoparser/mod.rs
++++ b/components/script/dom/servoparser/mod.rs
+@@ -1572,6 +1572,9 @@
+         if let Some(error) = error {
+             let mut certificate_decision = None;
+             let page = match error {
++                NetworkError::BlockedByFilter if !document.window().is_top_level() => {
++                    "<!doctype html><title>Blocked advertisement</title>".to_owned()
++                },
+                 NetworkError::SslValidation(reason, bytes, decision) => {
+                     certificate_decision = decision;
+                     let bytes_resource = resources::read_bytes(Resource::BadCertHTML);
+@@ -1597,7 +1600,8 @@
+                         .expect("CrashHTML Resource not valid utf8");
+                     resources::render_error_text(page, "${details}", &details)
+                 },
+-                NetworkError::LocalNetworkAccessDenied
++                NetworkError::BlockedByFilter
++                | NetworkError::LocalNetworkAccessDenied
+                 | NetworkError::UnsupportedScheme
+                 | NetworkError::CorsGeneral
+                 | NetworkError::CrossOriginResponse
+diff --git a/components/script/dom/window/history.rs b/components/script/dom/window/history.rs
+--- a/components/script/dom/window/history.rs
++++ b/components/script/dom/window/history.rs
+@@ -196,12 +196,20 @@
+             serialized_data,
+             state.handle_mut(),
+         )?;
++        // A fetch immediately following a path change must use the new page's filter rules.
++        let (ready, network) = if matches!(new_url.scheme(), "http" | "https")
++            && !document.url().is_equal_excluding_fragments(&new_url)
++        {
++            generic_channel::channel(self.global().time_profiler_chan().clone()).unzip()
++        } else {
++            (None, None)
++        };
+         let msg = match push_or_replace {
+             PushOrReplace::Push => {
+-                ScriptToConstellationMessage::PushHistoryState(stored, new_url.clone())
++                ScriptToConstellationMessage::PushHistoryState(stored, new_url.clone(), ready)
+             },
+             PushOrReplace::Replace => {
+-                ScriptToConstellationMessage::ReplaceHistoryState(stored, new_url.clone())
++                ScriptToConstellationMessage::ReplaceHistoryState(stored, new_url.clone(), ready)
+             },
+         };
+         self.window
+@@ -209,6 +217,11 @@
+             .script_to_constellation_chan()
+             .send(msg)
+             .map_err(|_| Error::InvalidState(Some("History channel is closed".into())))?;
++        if let Some(network) = network {
++            network.recv().map_err(|_| {
++                Error::InvalidState(Some("History update could not be confirmed".into()))
++            })?;
++        }
+         self.state_id.set(Some(state_id));
+ 
+         // TODO: Step 9 Update current entry to represent a GET request
+diff --git a/components/script/dom/window/window.rs b/components/script/dom/window/window.rs
+--- a/components/script/dom/window/window.rs
++++ b/components/script/dom/window/window.rs
+@@ -1087,7 +1087,8 @@
+         }
+     }
+ 
+-    /// A worker's script fetch inherits the creator's settings without borrowing its preloads.
++    /// A worker's script fetch inherits the creator's settings without borrowing its preloads
++    /// or its document-specific network filtering exceptions.
+     pub(crate) fn worker_script_request_client(&self) -> RequestClient {
+         self.document_request_client(&self.Document(), false)
+     }
+@@ -1097,18 +1098,20 @@
+         document: &Document,
+         include_page_resources: bool,
+     ) -> RequestClient {
+-        let (preloaded_resources, network_partition_key) = if include_page_resources {
++        let (document_url, preloaded_resources, network_partition_key) = if include_page_resources {
+             (
++                RequestClient::filter_document_url(document.url()),
+                 document.preloaded_resources().clone(),
+                 document.determine_the_network_partition_key(),
+             )
+         } else {
+             // The constellation supplies the worker partition after validating the client.
+-            (Default::default(), None)
++            (None, Default::default(), None)
+         };
+         RequestClient {
+             network_worker_token: None,
+             network_document_token: document.network_document_token(),
++            document_url,
+             preloaded_resources,
+             policy_container: document.policy_container().clone(),
+             origin: Origin::Origin(document.origin().immutable().clone()),
+diff --git a/components/script/dom/workers/dedicatedworkerglobalscope.rs b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+--- a/components/script/dom/workers/dedicatedworkerglobalscope.rs
++++ b/components/script/dom/workers/dedicatedworkerglobalscope.rs
+@@ -475,6 +475,7 @@
+                 let request_client = RequestClient {
+                     network_worker_token: init.resource_threads.worker_token,
+                     network_document_token: init.network_document_token,
++                    document_url: None,
+                     preloaded_resources: PreloadedResources::default(),
+                     policy_container,
+                     origin: Origin::Origin(origin.clone()),
+diff --git a/components/script/dom/workers/sharedworkerglobalscope.rs b/components/script/dom/workers/sharedworkerglobalscope.rs
+--- a/components/script/dom/workers/sharedworkerglobalscope.rs
++++ b/components/script/dom/workers/sharedworkerglobalscope.rs
+@@ -281,6 +281,7 @@
+         let request_client = RequestClient {
+             network_worker_token: None,
+             network_document_token: init.network_document_token.take(),
++            document_url: None,
+             preloaded_resources: PreloadedResources::default(),
+             policy_container: creation.policy_container,
+             origin: Origin::Origin(init.origin.clone()),
+diff --git a/components/script/event_loop/script_thread.rs b/components/script/event_loop/script_thread.rs
+--- a/components/script/event_loop/script_thread.rs
++++ b/components/script/event_loop/script_thread.rs
+@@ -3153,7 +3153,7 @@
+         browsing_context_id: BrowsingContextId,
+         webview_id: WebViewId,
+         new_pipeline_id: PipelineId,
+-        reason: UpdatePipelineIdReason,
++        reason: script_traits::IFrameUpdate,
+     ) {
+         let frame_element = self
+             .documents
+@@ -3594,7 +3594,7 @@
+             incomplete.load_data.url, incomplete.pipeline_id
+         );
+ 
+-        let realm_prerequisites = self.realm_prerequisites(
++        let mut realm_prerequisites = self.realm_prerequisites(
+             &incomplete.webview_state,
+             incomplete.pipeline_id,
+             final_url.clone(),
+@@ -3602,6 +3602,24 @@
+             incomplete.viewport_details,
+             incomplete.user_content_manager_id,
+         );
++        let apply_document_filters =
++            incomplete.parent_info.is_none() && origin.immutable() == &final_url.origin();
++        if apply_document_filters && let Some(selectors) = &metadata.cosmetic_selectors {
++            let lock = &self.shared_style_locks.ua_or_user;
++            let sheet = Stylesheet::from_str(
++                &format!("{selectors} {{ display: none !important }}"),
++                final_url.clone().into_url().into(),
++                Origin::User,
++                ServoArc::new(lock.wrap(MediaList::empty())),
++                lock.clone(),
++                None,
++                Some(&RustLogReporter),
++                QuirksMode::NoQuirks,
++                AllowImportRules::No,
++            );
++            Rc::make_mut(&mut realm_prerequisites.layout_config.user_stylesheets)
++                .push(DocumentStyleSheet(ServoArc::new(sheet)));
++        }
+         let image_cache = realm_prerequisites.image_cache;
+         let webview_state = incomplete.webview_state.clone();
+ 
+@@ -3777,6 +3795,10 @@
+         //   navigation start time set to navigationParams's response's timing
+         //   info's start time.
+         document.set_navigation_start(incomplete.navigation_start);
++        document.set_hide_disclosed_cards(
++            apply_document_filters && metadata.hide_disclosed_cards,
++            &metadata.disclosure_labels,
++        );
+ 
+         let referrer_policy = metadata
+             .headers
+@@ -3835,7 +3857,10 @@
+                     window_proxy.browsing_context_id(),
+                     webview_id,
+                     incomplete.pipeline_id,
+-                    UpdatePipelineIdReason::Navigation,
++                    script_traits::IFrameUpdate {
++                        reason: UpdatePipelineIdReason::Navigation,
++                        filtered: false,
++                    },
+                 );
+             } else if let Some(parent) = window_proxy.parent()
+                 && let Some((sender, receiver)) = generic_channel::channel()
+diff --git a/components/script/layout_dom/servo_layout_node.rs b/components/script/layout_dom/servo_layout_node.rs
+--- a/components/script/layout_dom/servo_layout_node.rs
++++ b/components/script/layout_dom/servo_layout_node.rs
+@@ -65,6 +65,13 @@
+ unsafe impl Sync for ServoLayoutNode<'_> {}
+ 
+ impl<'dom> ServoLayoutNode<'dom> {
++    /// Whether the active nested document was replaced by a local filter placeholder.
++    pub fn is_filtered_iframe(&self) -> bool {
++        self.node
++            .downcast::<crate::dom::types::HTMLIFrameElement>()
++            .is_some_and(|frame| frame.is_filtered_frame())
++    }
++
+     /// Create a new [`ServoLayoutNode`] for this given [`TrustedNodeAddress`].
+     ///
+     /// # Safety
+diff --git a/components/servo/network_manager.rs b/components/servo/network_manager.rs
+--- a/components/servo/network_manager.rs
++++ b/components/servo/network_manager.rs
+@@ -32,6 +32,7 @@
+ /// such as the HTTP cache. This data is not considered site data and is
+ /// therefore intentionally separate from `SiteDataManager`.
+ pub struct NetworkManager {
++    local_filter_rules: std::sync::Arc<std::sync::OnceLock<usize>>,
+     public_resource_threads: ResourceThreads,
+     private_resource_threads: ResourceThreads,
+     constellation_proxy: ConstellationProxy,
+@@ -44,10 +45,17 @@
+         constellation_proxy: ConstellationProxy,
+     ) -> Self {
+         Self {
++            local_filter_rules: public.local_filter_rule_count.clone(),
+             public_resource_threads: public.browser.clone(),
+             private_resource_threads,
+             constellation_proxy,
+         }
++    }
++
++    /// Number of accepted local filter rules for this browser instance. Returns
++    /// None during startup and zero when the network layer has no active rules.
++    pub fn local_filter_rule_count(&self) -> Option<usize> {
++        self.local_filter_rules.get().copied()
+     }
+ 
+     /// Returns cache entries currently stored in the HTTP cache.
+diff --git a/components/shared/constellation/from_script_message.rs b/components/shared/constellation/from_script_message.rs
+--- a/components/shared/constellation/from_script_message.rs
++++ b/components/shared/constellation/from_script_message.rs
+@@ -281,6 +281,7 @@
+         let request_client = RequestClient {
+             network_worker_token: None,
+             network_document_token: None,
++            document_url: None,
+             preloaded_resources: PreloadedResources::default(),
+             policy_container: self.policy_container.clone().unwrap_or_default(),
+             origin: Origin::Origin(client_origin),
+@@ -1078,9 +1079,17 @@
+     /// HTMLIFrameElement Forward or Back traversal.
+     TraverseHistory(TraversalDirection),
+     /// Inform the constellation of a pushed history state.
+-    PushHistoryState(Box<SerializedHistoryState>, ServoUrl),
++    PushHistoryState(
++        Box<SerializedHistoryState>,
++        ServoUrl,
++        Option<GenericSender<()>>,
++    ),
+     /// Inform the constellation of a replaced history state.
+-    ReplaceHistoryState(Box<SerializedHistoryState>, ServoUrl),
++    ReplaceHistoryState(
++        Box<SerializedHistoryState>,
++        ServoUrl,
++        Option<GenericSender<()>>,
++    ),
+     /// Gets the length of the joint session history from the constellation.
+     JointSessionHistoryLength(GenericSender<u32>),
+     /// Notification that this iframe should be removed.
+diff --git a/components/shared/embedder/lib.rs b/components/shared/embedder/lib.rs
+--- a/components/shared/embedder/lib.rs
++++ b/components/shared/embedder/lib.rs
+@@ -1127,6 +1127,9 @@
+ /// The result of a hit test in `Paint`.
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+ pub struct PaintHitTestResult {
++    /// The frontmost displayed surface is a browser-owned filter placeholder.
++    #[serde(default)]
++    pub filtered_frame: bool,
+     /// The pipeline id of the resulting item.
+     pub pipeline_id: PipelineId,
+ 
+diff --git a/components/shared/net/lib.rs b/components/shared/net/lib.rs
+--- a/components/shared/net/lib.rs
++++ b/components/shared/net/lib.rs
+@@ -479,6 +479,8 @@
+ #[derive(Debug, Deserialize, Serialize)]
+ pub struct NavigationReady {
+     pub opener_policy: NavigationOpenerPolicy,
++    /// The selected response is a local filter denial for an embedded document.
++    pub filtered_frame: bool,
+     pub url: ServoUrl,
+     pub isolate: bool,
+     pub bind: GenericCallback<GenericCallback<FetchResponseMsg>>,
+@@ -840,6 +842,14 @@
+             redirects: request.opener_redirects.clone(),
+             final_policy: opener_policy,
+         };
++        let filtered_frame = request
++            .client
++            .as_ref()
++            .is_some_and(|client| client.is_nested_browsing_context)
++            && matches!(
++                response.get_network_error(),
++                Some(NetworkError::BlockedByFilter)
++            );
+         Some(Box::pin(async move {
+             let (reply, receiver) = tokio::sync::oneshot::channel();
+             let mut reply = Some(reply);
+@@ -857,6 +867,7 @@
+                     url,
+                     isolate,
+                     bind,
++                    filtered_frame,
+                 })
+                 .is_err()
+             {
+@@ -1127,6 +1138,8 @@
+ /// endpoint may be passed to documents and workers.
+ #[derive(Clone)]
+ pub struct BrowserResourceThreads {
++    /// Count of accepted rules in the local snapshot shared by both profiles, once loaded.
++    pub local_filter_rule_count: std::sync::Arc<OnceLock<usize>>,
+     pub browser: ResourceThreads,
+     pub content: ResourceThreads,
+ }
+@@ -1602,6 +1615,11 @@
+         request::NetworkDocumentToken,
+         Option<GenericCallback<service_worker::WorkerFetch>>,
+     ),
++    UpdateNetworkDocumentUrl(
++        request::NetworkDocumentToken,
++        ServoUrl,
++        Option<GenericSender<()>>,
++    ),
+     RevokeDocumentResources(request::NetworkDocumentToken),
+     SetNetworkWorkerContext(
+         request::NetworkWorkerToken,
+@@ -1871,6 +1889,10 @@
+ /// Metadata about a loaded resource, such as is obtained from HTTP headers.
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+ pub struct Metadata {
++    /// Local user rules for the final navigation, independent of HTTP headers.
++    pub cosmetic_selectors: Option<String>,
++    pub hide_disclosed_cards: bool,
++    pub disclosure_labels: Vec<String>,
+     /// Final URL after redirects.
+     pub final_url: ServoUrl,
+ 
+@@ -1908,6 +1930,9 @@
+     /// Metadata with defaults for everything optional.
+     pub fn default(url: ServoUrl) -> Self {
+         Metadata {
++            cosmetic_selectors: None,
++            hide_disclosed_cards: false,
++            disclosure_labels: Vec::new(),
+             final_url: url,
+             location_url: None,
+             content_type: None,
+@@ -2027,6 +2052,7 @@
+ pub enum NetworkError {
+     LocalNetworkAccessDenied,
+     LoadCancelled,
++    BlockedByFilter,
+     /// SSL validation error, to be converted to Resource::BadCertHTML in the HTML parser.
+     SslValidation(String, Vec<u8>, Option<Uuid>),
+     /// Crash error, to be converted to Resource::Crash in the HTML parser.
+@@ -2094,6 +2120,7 @@
+             NetworkError::InvalidPort => write!(f, "Request attempted on bad port"),
+             NetworkError::LocalDirectoryError => write!(f, "Local directory access failed"),
+             NetworkError::LoadCancelled => write!(f, "Load cancelled"),
++            NetworkError::BlockedByFilter => write!(f, "Blocked by local content filter"),
+             NetworkError::SslValidation(s, _, _) => write!(f, "SSL validation error: {}", s),
+             NetworkError::Crash(s) => write!(f, "Crash: {}", s),
+             NetworkError::PartialResponseToNonRangeRequestError => write!(
+@@ -2206,12 +2233,12 @@
+ #[test]
+ fn navigator_language_and_http_header_agree() {
+     for (input, expected) in [
+-        ("en-gb", "en-GB"),
++        ("ru-ru", "ru-RU"),
+         ("sr-Latn-RS", "sr-Latn-RS"),
+         ("en-US-u-hc-h12", "en-US-u-hc-h12"),
+         ("", "en-US"),
+-        ("en,fr;q=0.9", "en-US"),
+-        ("en\nfr", "en-US"),
++        ("ru,en;q=0.9", "en-US"),
++        ("ru\nen", "en-US"),
+         ("🟢", "en-US"),
+     ] {
+         let (script, network) = browser_locale(input);
+diff --git a/components/shared/net/request.rs b/components/shared/net/request.rs
+--- a/components/shared/net/request.rs
++++ b/components/shared/net/request.rs
+@@ -52,6 +52,7 @@
+     pub internal_document_url: Option<ServoUrl>,
+     pub file_navigation: Option<RequestId>,
+     pub allows_browser_internals: bool,
++    pub document_url: Option<ServoUrl>,
+     pub webview: WebViewId,
+     pub pipeline: PipelineId,
+     pub client: NetworkClientContext,
+@@ -391,6 +392,9 @@
+     pub network_worker_token: Option<NetworkWorkerToken>,
+     #[serde(default)]
+     pub network_document_token: Option<NetworkDocumentToken>,
++    /// Document URL from the owning Window, for local page-specific filter exceptions.
++    #[serde(default)]
++    pub document_url: Option<ServoUrl>,
+     /// <https://html.spec.whatwg.org/multipage/#map-of-preloaded-resources>
+     pub preloaded_resources: PreloadedResources,
+     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-policy-container>
+@@ -408,6 +412,23 @@
+     pub has_trustworthy_ancestor_origin: bool,
+     /// <https://fetch.spec.whatwg.org/#determining-the-network-partition-key>
+     pub network_partition_key: NetworkPartitionKey,
++}
++
++impl RequestClient {
++    /// Keep document exceptions local to HTTP(S) and omit data that rules never inspect.
++    pub fn filter_document_url(mut url: ServoUrl) -> Option<ServoUrl> {
++        if !matches!(url.scheme(), "http" | "https") {
++            return None;
++        }
++        if !url.as_url().username().is_empty() || url.as_url().password().is_some() {
++            url.set_username("").ok()?;
++            url.set_password(None).ok()?;
++        }
++        if url.fragment().is_some() {
++            url.set_fragment(None);
++        }
++        Some(url)
++    }
+ }
+ 
+ /// <https://html.spec.whatwg.org/multipage/#system-visibility-state>
+diff --git a/components/shared/net/response.rs b/components/shared/net/response.rs
+--- a/components/shared/net/response.rs
++++ b/components/shared/net/response.rs
+@@ -82,6 +82,9 @@
+ /// A [Response](https://fetch.spec.whatwg.org/#concept-response) as defined by the Fetch spec
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+ pub struct Response {
++    /// Terminal DNS alias of the supplying connection, kept inside Net for cache filtering.
++    #[serde(skip)]
++    pub network_canonical_name: Option<String>,
+     pub response_type: ResponseType,
+     pub termination_reason: Option<TerminationReason>,
+     url: Option<ServoUrl>,
+@@ -99,6 +102,11 @@
+     pub referrer: Option<ServoUrl>,
+     /// <https://fetch.spec.whatwg.org/#response-redirect-taint>
+     pub redirect_taint: RedirectTaint,
++    /// Computed from the active profile for this navigation; never stored in a cache.
++    #[serde(skip)]
++    pub cosmetic_selectors: Option<String>,
++    pub hide_disclosed_cards: bool,
++    pub disclosure_labels: Vec<String>,
+     pub referrer_policy: ReferrerPolicy,
+     /// [CORS-exposed header-name list](https://fetch.spec.whatwg.org/#concept-response-cors-exposed-header-name-list)
+     pub cors_exposed_header_name_list: Vec<String>,
+@@ -126,6 +134,7 @@
+ impl Response {
+     pub fn new(url: ServoUrl, resource_timing: ResourceFetchTiming) -> Response {
+         Response {
++            network_canonical_name: None,
+             response_type: ResponseType::Default,
+             termination_reason: None,
+             url: Some(url),
+@@ -146,11 +155,15 @@
+             range_requested: false,
+             request_includes_credentials: true,
+             redirect_taint: Default::default(),
++            cosmetic_selectors: None,
++            hide_disclosed_cards: false,
++            disclosure_labels: Vec::new(),
+         }
+     }
+ 
+     pub fn network_error(e: NetworkError) -> Response {
+         Response {
++            network_canonical_name: None,
+             response_type: ResponseType::Error(e),
+             termination_reason: None,
+             url: None,
+@@ -171,6 +184,9 @@
+             range_requested: false,
+             request_includes_credentials: true,
+             redirect_taint: Default::default(),
++            cosmetic_selectors: None,
++            hide_disclosed_cards: false,
++            disclosure_labels: Vec::new(),
+         }
+     }
+ 
+@@ -325,6 +341,13 @@
+             metadata
+                 .tls_security_info
+                 .clone_from(&response.tls_security_info);
++            metadata
++                .cosmetic_selectors
++                .clone_from(&response.cosmetic_selectors);
++            metadata.hide_disclosed_cards = response.hide_disclosed_cards;
++            metadata
++                .disclosure_labels
++                .clone_from(&response.disclosure_labels);
+             metadata.redirect_taint = response.redirect_taint;
+             metadata
+         }
+diff --git a/components/shared/paint/display_list.rs b/components/shared/paint/display_list.rs
+--- a/components/shared/paint/display_list.rs
++++ b/components/shared/paint/display_list.rs
+@@ -24,6 +24,9 @@
+     ColorF, ExternalScrollId, PipelineId, PropertyBindingKey, ReferenceFrameKind, ScrollLocation,
+     SpatialId, StickyOffsetBounds, TransformStyle,
+ };
++
++/// The second WebRender hit-test tag word for a browser-painted cosmetic mask.
++pub const FILTERED_FRAME_HIT: u16 = 1;
+ 
+ /// A scroll type, describing whether what kind of action originated this scroll request.
+ /// This is a bitflag as it is also used to track what kinds of [`ScrollType`]s scroll
+@@ -1033,6 +1036,17 @@
+     }
+ }
+ 
++/// Geometry and input policy of an embedded document in its parent's display list.
++#[derive(Clone, Copy, Debug, Deserialize, MallocSizeOf, Serialize)]
++pub struct IFrameSurface {
++    /// Parent scroll node containing the surface.
++    pub spatial_node: ScrollTreeNodeId,
++    /// Content bounds in the reference frame.
++    pub rect: LayoutRect,
++    /// Whether pointing events can enter through this iframe element.
++    pub accepts_pointer_input: bool,
++}
++
+ /// A data structure which stores `Paint`-side information about
+ /// display lists sent to `Paint`.
+ #[derive(Clone, Debug, Deserialize, MallocSizeOf, Serialize)]
+@@ -1043,7 +1057,7 @@
+     /// A map of `<iframe>` [`PipelineId`]s to their rectangle and containing [`ScrollTreeNodeId`].
+     /// This can be used to translate from coordinates within an `<iframe>` to root WebView
+     /// coordinates.
+-    pub iframes: FxHashMap<PipelineId, (ScrollTreeNodeId, LayoutRect)>,
++    pub iframes: FxHashMap<PipelineId, IFrameSurface>,
+ 
+     /// The [`ViewportDetails`] that describe the viewport in the script/layout thread at
+     /// the time this display list was created.
+diff --git a/components/shared/script/lib.rs b/components/shared/script/lib.rs
+--- a/components/shared/script/lib.rs
++++ b/components/shared/script/lib.rs
+@@ -153,6 +153,15 @@
+     Navigation,
+     /// The pipeline id is being updated due to a history traversal.
+     Traversal,
++}
++
++/// Browser-selected presentation for an iframe's newly active pipeline.
++#[derive(Clone, Copy, Deserialize, Serialize)]
++pub struct IFrameUpdate {
++    /// Whether the active pipeline changed through navigation or history traversal.
++    pub reason: UpdatePipelineIdReason,
++    /// Whether the network filter blocked the navigation for this pipeline.
++    pub filtered: bool,
+ }
+ 
+ /// Messages sent to the `ScriptThread` event loop from the `Constellation`, `Paint`, and (for
+@@ -248,7 +257,7 @@
+         BrowsingContextId,
+         WebViewId,
+         PipelineId,
+-        UpdatePipelineIdReason,
++        IFrameUpdate,
+     ),
+     /// Updates the history state and url of a given pipeline.
+     UpdateHistoryState(
+diff --git a/components/system_resolver/Cargo.toml b/components/system_resolver/Cargo.toml
+--- a/components/system_resolver/Cargo.toml
++++ b/components/system_resolver/Cargo.toml
+@@ -16,6 +16,7 @@
+ path = "main.rs"
+ 
+ [dependencies]
++anti-ad-core.workspace = true
+ postcard = { workspace = true }
+ serde = { workspace = true, features = ["derive"] }
+ socket2 = "0.6"
+@@ -23,6 +24,9 @@
+ [target.'cfg(unix)'.dependencies]
+ libc = { workspace = true }
+ 
++[target.'cfg(target_os = "android")'.dependencies]
++libloading = "0.8"
++
+ [target.'cfg(windows)'.dependencies]
+ windows-sys = { workspace = true, features = ["Win32_Networking_WinSock"] }
+ 
+diff --git a/components/system_resolver/android.rs b/components/system_resolver/android.rs
+new file mode 100644
+--- /dev/null
++++ b/components/system_resolver/android.rs
+@@ -0,0 +1,56 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! Read the application's DNS binding at submission time, including a DNS-only binding.
++
++use std::io;
++use std::sync::OnceLock;
++
++use libloading::Library;
++
++type GetNetwork = unsafe extern "C" fn(*mut u64) -> libc::c_int;
++
++struct Getters {
++    process: GetNetwork,
++    dns: GetNetwork,
++    _library: Library,
++}
++
++fn getters() -> Option<&'static Getters> {
++    static GETTERS: OnceLock<Option<Getters>> = OnceLock::new();
++    GETTERS
++        .get_or_init(|| {
++            #[expect(unsafe_code)]
++            // SAFETY: libandroid is the NDK platform library. These API 31 functions both
++            // accept a writable net_handle_t*. Retaining the library keeps the symbols live.
++            unsafe {
++                let library = Library::new("libandroid.so").ok()?;
++                Some(Getters {
++                    process: *library
++                        .get::<GetNetwork>(b"android_getprocnetwork\0")
++                        .ok()?,
++                    dns: *library.get::<GetNetwork>(b"android_getprocdns\0").ok()?,
++                    _library: library,
++                })
++            }
++        })
++        .as_ref()
++}
++
++pub fn supports_network_binding() -> bool {
++    getters().is_some()
++}
++
++pub(super) fn current_network() -> io::Result<u64> {
++    let getters = getters().ok_or(io::ErrorKind::Unsupported)?;
++    let mut handle = 0;
++    #[expect(unsafe_code)]
++    // SAFETY: handle is writable for both calls. The process binding takes precedence.
++    unsafe {
++        if (getters.process)(&mut handle) != 0 || (handle == 0 && (getters.dns)(&mut handle) != 0) {
++            return Err(io::Error::last_os_error());
++        }
++    }
++    Ok(handle)
++}
+diff --git a/components/system_resolver/dns.rs b/components/system_resolver/dns.rs
+--- a/components/system_resolver/dns.rs
++++ b/components/system_resolver/dns.rs
+@@ -2,18 +2,18 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+ 
+-use std::ffi::CString;
++use std::ffi::{CStr, CString};
+ use std::{io, ptr};
+ 
+ #[cfg(unix)]
+ use libc::{
+-    AF_INET, AF_INET6, SOCK_STREAM, addrinfo as AddrInfo, freeaddrinfo, getaddrinfo,
++    AF_INET, AF_INET6, AI_CANONNAME, SOCK_STREAM, addrinfo as AddrInfo, freeaddrinfo, getaddrinfo,
+     sockaddr_in as SockAddrV4, sockaddr_in6 as SockAddrV6,
+ };
+ use socket2::SockAddr;
+ #[cfg(windows)]
+ use windows_sys::Win32::Networking::WinSock::{
+-    ADDRINFOA as AddrInfo, AF_INET, AF_INET6, SOCK_STREAM, SOCKADDR_IN as SockAddrV4,
++    ADDRINFOA as AddrInfo, AF_INET, AF_INET6, AI_CANONNAME, SOCK_STREAM, SOCKADDR_IN as SockAddrV4,
+     SOCKADDR_IN6 as SockAddrV6, freeaddrinfo, getaddrinfo,
+ };
+ 
+@@ -28,9 +28,49 @@
+     }
+ }
+ 
+-/// Obtain TCP addresses from the system resolver.
++fn terminal_name<'a>(host: &str, value: &'a CStr) -> Option<&'a str> {
++    anti_ad_core::canonical_alias(host, value.to_str().ok()?)
++}
++
++/// Obtain the addresses to dial and the terminal name from the same system resolver reply.
++pub fn lookup(host: &str, port: u16) -> io::Result<super::Answer> {
++    lookup_with(host, port, |input, hints, first| {
++        #[expect(unsafe_code)]
++        // SAFETY: all arguments live through the call. A null service selects address lookup.
++        unsafe {
++            getaddrinfo(input.as_ptr().cast(), ptr::null(), hints, first)
++        }
++    })
++}
++
++#[cfg(target_os = "android")]
++pub(super) fn lookup_on_network(host: &str, network: u64) -> io::Result<super::Answer> {
++    #[expect(unsafe_code, reason = "NDK declaration from android/multinetwork.h")]
++    #[link(name = "android")]
++    unsafe extern "C" {
++        fn android_getaddrinfofornetwork(
++            network: u64,
++            node: *const libc::c_char,
++            service: *const libc::c_char,
++            hints: *const AddrInfo,
++            result: *mut *mut AddrInfo,
++        ) -> libc::c_int;
++    }
++    lookup_with(host, 0, |input, hints, first| {
++        #[expect(unsafe_code)]
++        // SAFETY: the NDK accepts the same hints and output ownership as libc getaddrinfo.
++        unsafe {
++            android_getaddrinfofornetwork(network, input.as_ptr(), ptr::null(), hints, first)
++        }
++    })
++}
++
+ #[expect(unsafe_code)]
+-pub fn lookup(host: &str, port: u16) -> io::Result<super::Answer> {
++fn lookup_with(
++    host: &str,
++    port: u16,
++    resolve: impl FnOnce(&CStr, &AddrInfo, &mut *mut AddrInfo) -> i32,
++) -> io::Result<super::Answer> {
+     #[cfg(windows)]
+     {
+         // The standard socket library initializes Winsock. This socket remains unbound.
+@@ -43,11 +83,17 @@
+     let input = CString::new(host)?;
+     // SAFETY: zeroed addrinfo fields are the platform-defined defaults for input hints.
+     let mut hints: AddrInfo = unsafe { std::mem::zeroed() };
++    #[cfg(unix)]
++    {
++        hints.ai_flags = AI_CANONNAME;
++    }
++    #[cfg(windows)]
++    {
++        hints.ai_flags = AI_CANONNAME as i32;
++    }
+     hints.ai_socktype = SOCK_STREAM;
+     let mut first = ptr::null_mut();
+-    // SAFETY: the name, hints and output pointer live through the call. A null service
+-    // requests addresses only. AddressList takes ownership on success.
+-    let status = unsafe { getaddrinfo(input.as_ptr().cast(), ptr::null(), &hints, &mut first) };
++    let status = resolve(&input, &hints, &mut first);
+     if status != 0 || first.is_null() {
+         return Err(io::Error::other(format!(
+             "system address lookup failed ({status})"
+@@ -56,6 +102,7 @@
+     let list = AddressList(first);
+     let mut next = list.0;
+     let mut addresses = Vec::new();
++    let mut canonical = None;
+     for _ in 0..32 {
+         // SAFETY: the system owns the linked nodes until AddressList is dropped.
+         let Some(entry) = (unsafe { next.as_ref() }) else {
+@@ -95,6 +142,27 @@
+             .ok_or_else(|| io::Error::other("invalid system socket family"))?;
+         address.set_port(port);
+         addresses.push(address);
++        if canonical.is_none() && !entry.ai_canonname.is_null() {
++            // SAFETY: ai_canonname is a NUL-terminated string owned by the same live list.
++            let value = unsafe { CStr::from_ptr(entry.ai_canonname.cast()) };
++            canonical = terminal_name(host, value).map(str::to_owned);
++        }
+     }
+-    Ok(addresses)
++    Ok((addresses, canonical))
+ }
++
++#[test]
++fn invalid_resolver_text_cannot_abort_address_selection() {
++    let host = "assets.example";
++    assert_eq!(terminal_name(host, c"cdn.example."), Some("cdn.example"));
++    assert_eq!(terminal_name(host, c"ASSETS.example."), None);
++    assert_eq!(terminal_name(host, c"\xff.example"), None);
++}
++
++#[cfg(target_os = "android")]
++#[test]
++fn invalid_network_handle_does_not_fall_back_to_the_default_network() {
++    assert!(!lookup("localhost", 80).unwrap().0.is_empty());
++    // Android encodes real networks in the upper bits of a handle with a fixed low word.
++    assert!(lookup_on_network("localhost", 1).is_err());
++}
+diff --git a/components/system_resolver/lib.rs b/components/system_resolver/lib.rs
+--- a/components/system_resolver/lib.rs
++++ b/components/system_resolver/lib.rs
+@@ -11,21 +11,24 @@
+ 
+ use serde::{Deserialize, Serialize};
+ 
++#[cfg(target_os = "android")]
++pub mod android;
+ mod dns;
+ pub use dns::lookup;
+ 
+ pub const WORKER_ARGUMENT: &str = "--secro-system-resolver";
+ pub const MAX_FRAME: usize = 4096;
+-pub type Answer = Vec<SocketAddr>;
++pub type Answer = (Vec<SocketAddr>, Option<String>);
+ 
+ // std's serialized SocketAddrV6 omits flowinfo and scope_id. Preserve both for local interfaces.
+ #[derive(Deserialize, Serialize)]
+ pub struct WireAnswer {
+     peers: Vec<(IpAddr, u32, u32)>,
++    canonical_name: Option<String>,
+ }
+ 
+ impl WireAnswer {
+-    fn from_lookup(addresses: Answer) -> Self {
++    fn from_lookup((addresses, canonical_name): Answer) -> Self {
+         let peers = addresses
+             .into_iter()
+             .map(|address| match address {
+@@ -33,7 +36,10 @@
+                 SocketAddr::V6(addr) => (IpAddr::V6(*addr.ip()), addr.flowinfo(), addr.scope_id()),
+             })
+             .collect();
+-        Self { peers }
++        Self {
++            peers,
++            canonical_name,
++        }
+     }
+ 
+     pub fn into_answer(self, port: u16) -> io::Result<Answer> {
+@@ -48,13 +54,15 @@
+                 IpAddr::V6(ip) => SocketAddr::V6(SocketAddrV6::new(ip, port, flow, scope)),
+             })
+             .collect();
+-        Ok(addresses)
+-    }
+-}
+-
+-/// A bounded hostname sent to a resolver worker.
++        Ok((addresses, self.canonical_name))
++    }
++}
++
++/// A lookup captures the Android DNS network before a pooled worker receives the name.
+ pub struct WorkerRequest {
+     host: String,
++    #[cfg(target_os = "android")]
++    network: u64,
+ }
+ 
+ impl WorkerRequest {
+@@ -62,12 +70,20 @@
+         if host.is_empty() || host.len() > MAX_FRAME {
+             return Err(io::Error::other("invalid resolver host length"));
+         }
+-        Ok(Self { host })
++        Ok(Self {
++            host,
++            #[cfg(target_os = "android")]
++            network: android::current_network()?,
++        })
+     }
+ 
+     pub fn encode(&self) -> Vec<u8> {
+-        let mut frame = Vec::with_capacity(2 + self.host.len());
++        let mut frame = Vec::with_capacity(
++            2 + if cfg!(target_os = "android") { 8 } else { 0 } + self.host.len(),
++        );
+         frame.extend_from_slice(&(self.host.len() as u16).to_be_bytes());
++        #[cfg(target_os = "android")]
++        frame.extend_from_slice(&self.network.to_be_bytes());
+         frame.extend_from_slice(self.host.as_bytes());
+         frame
+     }
+@@ -82,14 +98,25 @@
+         if !(1..=MAX_FRAME).contains(&length) {
+             return Err(io::Error::other("invalid resolver request length"));
+         }
++        #[cfg(target_os = "android")]
++        let network = {
++            let mut bytes = [0; 8];
++            input.read_exact(&mut bytes)?;
++            u64::from_be_bytes(bytes)
++        };
+         let mut name = vec![0; length];
+         input.read_exact(&mut name)?;
+         Ok(Some(Self {
+             host: String::from_utf8(name).map_err(io::Error::other)?,
++            #[cfg(target_os = "android")]
++            network,
+         }))
+     }
+ 
+     fn lookup(&self) -> io::Result<Answer> {
++        #[cfg(target_os = "android")]
++        return dns::lookup_on_network(&self.host, self.network);
++        #[cfg(not(target_os = "android"))]
+         dns::lookup(&self.host, 0)
+     }
+ }
+@@ -136,13 +163,19 @@
+         use std::io::Cursor;
+         let mut frames = Vec::new();
+         for host in ["localhost".to_owned(), "a".repeat(MAX_FRAME)] {
+-            let request = WorkerRequest { host };
++            let request = WorkerRequest {
++                host,
++                #[cfg(target_os = "android")]
++                network: 0xa123456789abcdef,
++            };
+             frames.extend(request.encode());
+         }
+         let mut input = Cursor::new(frames);
+         for expected in ["localhost".to_owned(), "a".repeat(MAX_FRAME)] {
+             let decoded = WorkerRequest::read(&mut input).unwrap().unwrap();
+             assert_eq!(decoded.host, expected);
++            #[cfg(target_os = "android")]
++            assert_eq!(decoded.network, 0xa123456789abcdef);
+         }
+         assert!(WorkerRequest::read(&mut input).unwrap().is_none());
+         for mut bad in [&[0][..], &[0, 0][..], &[0xff, 0xff][..], &[0, 2, b'x'][..]] {
+@@ -158,9 +191,12 @@
+             SocketAddr::V6(SocketAddrV6::new("fe80::2".parse().unwrap(), 443, 17, 8)),
+             "192.0.2.3:443".parse().unwrap(),
+         ];
+-        let answer = WireAnswer::from_lookup(input.clone());
++        let answer = WireAnswer::from_lookup((input.clone(), Some("canonical.example".into())));
+         let encoded = postcard::to_stdvec(&answer).unwrap();
+         let result: WireAnswer = postcard::from_bytes(&encoded).unwrap();
+-        assert_eq!(result.into_answer(443).unwrap(), input);
+-    }
+-}
++        assert_eq!(
++            result.into_answer(443).unwrap(),
++            (input, Some("canonical.example".into()))
++        );
++    }
++}

@@ -1,0 +1,69 @@
+[package]
+edition = "2021"
+name = "tracing-perfetto"
+version = "0.1.5"
+authors = ["csmoe@msn.com"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = """
+Tracing layer for recording spans and events as perfetto event format.
+"""
+readme = "README.md"
+keywords = [
+    "perfetto",
+    "tracing",
+    "subscriber",
+    "profiling",
+]
+categories = [
+    "development-tools::debugging",
+    "development-tools::profiling",
+]
+license = "MIT"
+repository = "https://github.com/csmoe/tracing-perfetto"
+
+[lib]
+name = "tracing_perfetto"
+path = "src/lib.rs"
+
+[[test]]
+name = "log"
+path = "tests/log.rs"
+
+[dependencies.anyhow]
+version = "1.0.86"
+
+[dependencies.bytes]
+version = "1.6.0"
+
+[dependencies.prost]
+version = "0.12"
+
+[dependencies.rand]
+version = "0.8.5"
+
+[dependencies.thread-id]
+version = "4.2.1"
+
+[dependencies.tracing]
+version = "0.1"
+
+[dependencies.tracing-subscriber]
+version = "0.3"
+
+[dev-dependencies.anyhow]
+version = "1"
+
+[dev-dependencies.tokio]
+version = "1"
+features = ["full"]
+
+[dev-dependencies.tracing]
+version = "0.1"
+
+[dev-dependencies.tracing-subscriber]
+version = "0.3"

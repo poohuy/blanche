@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Assemble the browser's engine from its pinned sources and integration patch."""
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+BUILD = ROOT / ".build"
+PATCH = ROOT / "integration" / "browser.patch"
+ENGINE = ROOT / "vendor" / "secro"
+
+
+def git(directory, *args):
+    return subprocess.check_output(["git", "-C", directory, *args], text=True).strip()
+
+
+def main():
+    revisions = []
+    for name in ("secro", "anti-ad-core"):
+        relative = f"vendor/{name}"
+        entry = git(ROOT, "ls-files", "--stage", "--", relative).split()
+        if not entry or entry[0] != "160000" or not (ROOT / relative / ".git").exists():
+            raise SystemExit("Initialize dependencies with git submodule update --init --recursive")
+        if git(ROOT / relative, "rev-parse", "HEAD") != entry[1]:
+            raise SystemExit(f"Run git submodule update --init -- {relative}")
+        revisions.append(entry[1])
+    fingerprint = "\n".join([*revisions, hashlib.sha256(PATCH.read_bytes()).hexdigest()]) + "\n"
+    BUILD.mkdir(exist_ok=True)
+    engine = BUILD / "secro"
+    marker = engine / ".blanche-source"
+    if marker.is_file() and marker.read_text() == fingerprint:
+        return
+    if engine.exists() and not marker.is_file():
+        raise SystemExit(f"Move the existing unmanaged directory aside: {engine}")
+    # Keep concurrent preparations from replacing each other's source trees.
+    lock = BUILD / "prepare.lock"
+    try:
+        lock.mkdir()
+    except FileExistsError:
+        raise SystemExit(f"Another preparation is active. If interrupted, remove {lock}.") from None
+    try:
+        with tempfile.TemporaryDirectory(prefix="prepare-", dir=BUILD) as directory:
+            temp = Path(directory)
+            source = temp / "source"
+            source.mkdir()
+            archive = temp / "engine.tar"
+            subprocess.run(["git", "-C", ENGINE, "archive", "-o", archive, revisions[0]], check=True)
+            subprocess.run(["tar", "-xf", archive, "-C", source], check=True)
+            # Suppress discovery of the enclosing checkout when applying relative paths.
+            env = {**os.environ, "GIT_CEILING_DIRECTORIES": str(temp)}
+            subprocess.run(["git", "apply", "--no-index", "--whitespace=error", PATCH],
+                           cwd=source, env=env, check=True)
+            (source / marker.name).write_text(fingerprint)
+            backup = temp / "previous"
+            if engine.exists():
+                engine.rename(backup)
+            try:
+                source.rename(engine)
+            except OSError:
+                if backup.exists():
+                    backup.rename(engine)
+                raise
+    finally:
+        lock.rmdir()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,173 @@
+[workspace]
+resolver = "2"
+members = ["ports/blanche"]
+default-members = ["ports/blanche"]
+exclude = [".build/secro", "vendor/secro", "vendor/anti-ad-core", "third_party/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+authors = ["Blanche Maintainers"]
+license = "MPL-2.0"
+description = "Blanche web browser"
+repository = "https://github.com/poohuy/blanche"
+
+[workspace.dependencies]
+accesskit = { version = "0.25", features = ["serde"] }
+android_logger = "0.15"
+backtrace = "0.3"
+bpaf = "0.9.26"
+cap-std = "4.0.3"
+cfg-if = "1.0.4"
+crossbeam-channel = "0.5"
+dirs = "7.0"
+dpi = "0.1"
+egui = { version = "0.38", features = ["monochrome_emoji_fonts"] }
+egui-winit = { version = "0.38", default-features = false }
+egui_glow = "0.38"
+env_filter = "0.1.4"
+euclid = "0.22"
+flate2 = "1.1"
+gilrs = "0.11.1"
+glow = "0.17.0"
+headers = "0.4"
+hilog = "0.2.2"
+hitrace = { version = "0.2.0", features = ["api-19", "tracing-rs"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "rayon", "webp"] }
+ipc-channel = { version = "=0.23.2", path = ".build/secro/third_party/ipc-channel" }
+itertools = "0.15"
+jni = "0.22"
+keyboard-types = { version = "0.8.3", features = ["serde", "webdriver"] }
+libc = "0.2"
+log = "0.4.32"
+mach2 = "0.7"
+memmap2 = "0.9.10"
+mime_guess = "2.0.5"
+napi-derive-ohos = "1.2.0"
+napi-ohos = "1.2.0"
+nix = "0.30"
+objc2-app-kit = { version = "0.3.2", default-features = false }
+objc2-foundation = { version = "0.3.1", default-features = false }
+ohos-abilitykit-sys = "0.1.6"
+ohos-deviceinfo = "0.1.0"
+ohos-ime = "0.4.2"
+ohos-ime-sys = "0.2.4"
+ohos-sys-opaque-types = "0.1.7"
+ohos-vsync = "0.1.3"
+ohos-window-manager-sys = "0.1"
+ohos-window-sys = "0.1.7"
+raw-window-handle = "0.6"
+rfd = "0.18.0"
+rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
+serde_json = "1.0"
+servo = { version = "=0.9.0", path = ".build/secro/components/servo", default-features = false }
+servo-allocator = { version = "=0.9.0", path = ".build/secro/components/allocator" }
+servo-base = { version = "=0.9.0", path = ".build/secro/components/shared/base" }
+signal-hook-registry = "1.4.8"
+surfman = "0.14.0"
+tempfile = "3"
+tokio = "1"
+tracing = "0.1.44"
+tracing-perfetto = { path = "third_party/tracing-perfetto", version = "0.1.5" }
+tracing-subscriber = "0.3.23"
+url = "2.5"
+webdriver_server = { package = "servo-webdriver-server", version = "=0.9.0", path = ".build/secro/components/webdriver_server" }
+windows-sys = "0.101"
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita-crossfont"] }
+winresource = "0.1"
+xcomponent-sys = "0.4.0"
+
+[patch.crates-io]
+gaol = { path = ".build/secro/third_party/gaol" }
+surfman = { path = ".build/secro/third_party/surfman" }
+ipc-channel = { path = ".build/secro/third_party/ipc-channel" }
+accesskit_atspi_common = { path = "third_party/accesskit_atspi_common" }
+accesskit_unix = { path = "third_party/accesskit_unix" }
+atspi-common = { path = "third_party/atspi-common" }
+atspi-proxies = { path = "third_party/atspi-proxies" }
+paste = { path = ".build/secro/third_party/paste-compat" }
+sctk-adwaita = { path = ".build/secro/third_party/sctk-adwaita" }
+
+[workspace.lints.clippy]
+manual_string_new = "warn"
+
+[workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(crown)', 'cfg(coverage)', 'cfg(llvm_pgo)'] }
+
+# RSA key generation could be very slow without compilation
+# optimizations, in development mode. Without optimizations, WPT might
+# consider RSA key generation tests fail due to timeout.
+# Building with higher optimization levels can speed up the key
+# generation process to avoid false negative result in those tests.
+# More details: <https://docs.rs/rsa/0.10.0-rc.18/rsa/index.html>
+
+[profile.dev.package.crypto-bigint]
+opt-level = 3
+
+[profile.dev.package.servo-script]
+# On windows builds the default 256 codegen units cause the script rlib file
+# to exceed 4 GB, whichs causes build errors due to
+# https://github.com/rust-lang/rust/issues/151184.
+# Reducing the codegen-units seems to significantly decrease the rlib size and
+# avoids the issue.
+codegen-units = 16
+
+# pbkdf2 could be very slow without compilation optimizations, which
+# causes timeout in the WPT tests for WebCrypto. Building with higher
+# optimization levels help prevent these false negative WPT results.
+
+[profile.dev.package.sha1]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+# Force tikv-jemalloc-sys to build with at least -O1.
+# This can help with build environments that force _FORTIFY_SOURCE, such as Nix.
+# More details: <https://github.com/tikv/jemallocator/issues/108>
+
+[profile.dev.package.tikv-jemalloc-sys]
+opt-level = 1
+
+# An optimized build for CI, to improve test runtime, but with debug assertions turned on.
+
+[profile.checked-release]
+inherits = "release"
+debug-assertions = true
+overflow-checks = true
+
+# Disk-space is limited in CI, so we disabled features that are not needed for code coverage.
+# Locally using the default `dev` profile is perfectly fine.
+
+[profile.coverage]
+inherits = "dev"
+incremental = false
+debug = false
+
+# A profile between `dev` and `release` which aims to offer a compromise between
+# fast incremental rebuilds and runtime speed.
+
+[profile.medium]
+inherits = "dev"
+opt-level = 2
+incremental = true
+debug = "line-tables-only"
+
+[profile.production]
+inherits = "release"
+debug-assertions = false
+lto = true
+codegen-units = 1
+opt-level = "s"
+
+[profile.production-stripped]
+inherits = "production"
+strip = true
+
+[profile.profiling]
+inherits = "release"
+debug-assertions = false
+debug = true
+lto = "thin"
+codegen-units = 1

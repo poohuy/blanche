@@ -1,0 +1,35 @@
+<!doctype html>
+<meta charset="utf-8">
+<main></main>
+<script>
+(async () => {
+    const kind = new URL(location.href).searchParams.get("kind");
+    const cards = await (await fetch("/api/cards")).json();
+    const card = cards.find(item => item.kind === kind);
+    const article = document.createElement("article");
+    if (card.disclosure) {
+        const label = document.createElement("span");
+        label.dataset.role = "disclosure";
+        label.textContent = card.disclosure;
+        article.append(label);
+    }
+    const heading = document.createElement("h2");
+    heading.textContent = card.title;
+    article.append(heading);
+    const slot = document.createElement("div");
+    slot.className = card.classes;
+    slot.append(article);
+    document.querySelector("main").append(slot);
+    const image = new Image();
+    const outcome = new Promise(resolve => {
+        image.onload = () => resolve("loaded");
+        image.onerror = () => resolve("blocked");
+    });
+    image.src = "https://ads.unknown.test/banner.jpg";
+    article.append(image);
+    const disclosure = article.querySelector('[data-role="disclosure"]')?.textContent || "none";
+    const load = await outcome;
+    document.title = [heading.textContent, disclosure, load,
+        article.getClientRects().length ? "visible" : "hidden"].join(",");
+})().catch(e => document.title = "error," + e);
+</script>

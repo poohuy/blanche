@@ -1,0 +1,32 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+html,body { margin:0; overflow-anchor:none; background:white }
+#row { position:relative; height:260px }
+iframe { position:absolute; left:10px; top:60px; width:175px; height:150px; border:0 }
+button { position:absolute; left:220px; top:60px; width:150px; height:150px }
+#spacer { height:1400px }
+#feed div { height:128px; position:relative }
+#feed iframe { top:0; height:128px }
+</style>
+<div id="row"><button onclick="window.cardClicks++">Product card</button></div>
+<div id="spacer"></div><div id="feed"></div>
+<script>
+window.cardClicks=0;
+window.pageDowns=0;
+addEventListener("pointerdown", () => window.pageDowns++);
+function newAd() {
+    const iframe = document.createElement("iframe");
+    iframe.src = "https://ad.test/slot";
+    return iframe;
+}
+const ad = newAd();
+document.getElementById("row").append(ad);
+window.expandFeed = () => {
+    ad.style.left="190px";
+    const slot=document.createElement("div");
+    slot.className = "sponsored-slot verified-ad";
+    slot.append(newAd());
+    document.getElementById("feed").append(slot);
+};
+</script>
